@@ -29,7 +29,7 @@ pub struct EliasFanoU128 {
     l: u32,
     low_mask: u128,
     max_hi: u64,
-    lows: PackedLows,
+    lows: PackedBitmap,
     highs: BitVecSelect0,
 }
 
@@ -42,7 +42,7 @@ impl EliasFanoU128 {
                 l: 0,
                 low_mask: 0,
                 max_hi: 0,
-                lows: PackedLows::new(0, 0),
+                lows: PackedBitmap::new(0, 0),
                 highs: BitVecSelect0::new(1),
             };
         }
@@ -66,7 +66,7 @@ impl EliasFanoU128 {
         let m_u128 = max_hi_u128 + (n as u128) + 1;
         let m = usize::try_from(m_u128).expect("bitvector too large to allocate");
 
-        let mut lows = PackedLows::new(l, n);
+        let mut lows = PackedBitmap::new(l, n);
         let mut bv = BitVecSelect0Builder::new(m);
 
         for (i, &v) in sorted.iter().enumerate() {
@@ -151,7 +151,7 @@ impl EliasFanoU128 {
         let highs = BitVecSelect0::read(reader).await?;
 
         // Read PackedLows
-        let lows = PackedLows::read(reader).await?;
+        let lows = PackedBitmap::read(reader).await?;
 
         Ok(Self {
             n,
@@ -162,30 +162,9 @@ impl EliasFanoU128 {
             highs,
         })
     }
-    // pub fn bucket_range_by_high(&self, h: u64) -> (usize, usize) {
-    //     if self.n == 0 {
-    //         return (0, 0);
-    //     }
-    //     if h > self.max_hi {
-    //         return (self.n, self.n);
-    //     }
-    //     let h_usize = h as usize;
-
-    //     // end(h) = select0(h) - h
-    //     let z_end = self.highs.select0(h_usize);
-    //     let end = z_end - h_usize;
-
-    //     // start(0)=0; start(h)=end(h-1)
-    //     let start = if h_usize == 0 {
-    //         0
-    //     } else {
-    //         let z_prev = self.highs.select0(h_usize - 1);
-    //         z_prev - (h_usize - 1)
-    //     };
-
-    //     (start.min(self.n), end.min(self.n))
-    // }
-    pub fn bucket_range_by_high(&self, h: u64) -> (usize, usize) {
+    /// Returns the range of indices for the bucket containing values with
+    /// high bits equal to h.
+    fn bucket_range_by_high(&self, h: u64) -> (usize, usize) {
         if self.n == 0 {
             return (0, 0);
         }
@@ -207,58 +186,6 @@ impl EliasFanoU128 {
 
         (start.min(self.n), end.min(self.n))
     }
-
-    /// Coarse EF bucket for high value h: all indices i with (value[i] >> L) == h.
-    ///
-    /// In Elias-Fano encoding:
-    /// - For value at index i with high h, bit at position (h+i) is set to 1
-    /// - The bitvector has length max_hi + n + 1
-    /// - To find bucket for high h: we need to find where values with high h start
-    /// - Standard formula: start = select0(h) - h, end = select0(h+1) - (h+1)
-    /// - However, for h=0, select0(0) finds the first zero which comes AFTER
-    ///   all high=0 values, so we need special handling
-    // pub fn bucket_range_by_high(&self, h: u64) -> (usize, usize) {
-    //     if self.n == 0 {
-    //         return (0, 0);
-    //     }
-    //     if h > self.max_hi {
-    //         return (self.n, self.n);
-    //     }
-
-    //     let z0 = self.highs.select0(h as usize);
-    //     let mut start = z0.saturating_sub(h as usize);
-
-    //     // Special case for h=0: if select0(0) finds a zero at position k,
-    //     // that means bits 0..k-1 are set (all high=0 values), and bit k is zero.
-    //     // So start should be 0, not k.
-    //     if h == 0 {
-    //         if z0 > 0 {
-    //             // There are ones before the first zero, so high=0 values start at 0
-    //             start = 0;
-    //         }
-    //     } else {
-    //         // For h > 0, start is the number of values with high < h
-    //         // This equals select0(h-1) for h > 0
-    //         let z_prev = self.highs.select0((h as usize) - 1);
-    //         start = z_prev.saturating_sub((h as usize) - 1);
-    //     }
-
-    //     let end = if h == self.max_hi {
-    //         self.n
-    //     } else {
-    //         if h == 0 {
-    //             // For h=0, select0(0) gives us the number of high=0 values
-    //             // (it's the position of the first zero, which equals the count of ones before it)
-    //             z0.min(self.n)
-    //         } else {
-    //             let z1 = self.highs.select0((h as usize) + 1);
-    //             let e = z1.saturating_sub((h as usize) + 1);
-    //             e.min(self.n)
-    //         }
-    //     };
-
-    //     (start.min(self.n), end.min(self.n))
-    // }
 
     /// Candidate indices to consult for equality with x.
     /// If hi-bucket width <= SMALL_BUCKET, returns coarse bucket without consulting low bits.
@@ -295,9 +222,6 @@ impl EliasFanoU128 {
         // If candidate is coarse (small), just linearly verify; else candidate range
         // already points to the exact answer at s (because we refined by lows).
         if e - s <= SMALL_BUCKET {
-            // Confirm by reading full values elsewhere in your pipeline; we only have lows+hi here.
-            // Within EF alone, we can still compute the exact answer using lows if needed.
-            // For exactness, fall back to the exact path:
             return self.lower_bound_exact(x);
         }
         s
@@ -419,6 +343,7 @@ impl EliasFanoU128 {
 
     /* ---- exact paths (always consult lows when needed) ---- */
 
+    /// EXACT lower_bound: first index i with value[i] >= x, else n.
     fn lower_bound_exact(&self, x: u128) -> usize {
         if self.n == 0 {
             return 0;
@@ -504,16 +429,19 @@ impl EliasFanoU128 {
     }
 }
 
-/* ---------------- Packed lows ---------------- */
+// ---------------- Packed Bitmap -----------------------------
+// Data structure to store vector of values each with `l` bits.
+// Values are packed into 64-bit words.
+// ------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct PackedLows {
+struct PackedBitmap {
     l: u32,         // number of bits per value
     n: usize,       // number of values
     data: Vec<u64>, // packed data
 }
 
-impl PackedLows {
+impl PackedBitmap {
     fn new(l: u32, n: usize) -> Self {
         if l == 0 || n == 0 {
             return Self {
@@ -552,29 +480,15 @@ impl PackedLows {
             let ww = pos >> 6;
             let off = pos & 63;
             let take = remaining.min(64 - off);
-            let mask: u64 = if take == 64 {
-                !0u64
-            } else {
-                ((1u64 << take) - 1) << off
-            };
+            let mask: u64 = low_mask_u64(take) << off;
 
             self.data[ww] &= !mask;
-            let chunk = (vv as u64) & Self::low_mask_u64(take);
+            let chunk = (vv as u64) & low_mask_u64(take);
             self.data[ww] |= chunk << off;
 
             vv >>= take;
             pos += take;
             remaining -= take;
-        }
-    }
-
-    #[inline]
-    fn low_mask_u64(bits: usize) -> u64 {
-        debug_assert!(bits <= 64);
-        if bits == 64 {
-            !0u64
-        } else {
-            (1u64 << bits) - 1
         }
     }
 
@@ -745,7 +659,7 @@ impl BitVecSelect0Builder {
     #[inline]
     fn set1(&mut self, bit: usize) {
         assert!(bit < self.len_bits);
-        self.words[bit >> 6] |= 1u64 << (bit & 63);
+        self.words[bit >> 6] |= low_mask_u64(bit & 63);
     }
 
     fn finish(self) -> BitVecSelect0 {
@@ -757,11 +671,7 @@ impl BitVecSelect0Builder {
         }
 
         let last_word_bits = self.len_bits - ((self.words.len() - 1) * 64);
-        let last_mask = if last_word_bits == 64 {
-            !0u64
-        } else {
-            (1u64 << last_word_bits) - 1
-        };
+        let last_mask = low_mask_u64(last_word_bits);
 
         let total_zeros = self.len_bits - (*prefix_ones.last().unwrap() as usize);
         let num_blocks = (total_zeros + SUPER - 1) / SUPER + 1;
@@ -894,11 +804,7 @@ impl BitVecSelect0 {
         let offset = start_bitpos & 63;
 
         let last_word_bits = self.len_bits - ((self.words.len() - 1) * 64);
-        let last_mask = if last_word_bits == 64 {
-            !0u64
-        } else {
-            (1u64 << last_word_bits) - 1
-        };
+        let last_mask = low_mask_u64(last_word_bits);
 
         // first word
         if wi < self.words.len() {
@@ -966,11 +872,7 @@ impl BitVecSelect0 {
         let offset = start_bitpos & 63;
 
         let last_word_bits = self.len_bits - ((self.words.len() - 1) * 64);
-        let last_mask = if last_word_bits == 64 {
-            !0u64
-        } else {
-            (1u64 << last_word_bits) - 1
-        };
+        let last_mask = low_mask_u64(last_word_bits);
 
         // first word
         if wi < self.words.len() {
@@ -1096,17 +998,15 @@ fn select_in_word_1(mut w: u64, r: usize) -> usize {
     w.trailing_zeros() as usize
 }
 
-/* ---------------- Notes on cache-line layout ----------------
-- The `Select0Block { super_pos, sub_delta[8] }` is exactly what you want:
-  once you fetch blocks[block_i], the next data you touch is blk.sub_delta[sub_i],
-  which is in the same cache line.
-
-- If you want to be even more explicit:
-    * make blocks `#[repr(C, align(64))]` (or align(32))
-    * and pad the struct to 64 bytes
-  That guarantees one block per cache line (at the cost of more memory).
-  Usually not worth it: the default layout already keeps super_pos + 8 deltas contiguous.
---------------------------------------------------------------*/
+#[inline]
+fn low_mask_u64(bits: usize) -> u64 {
+    debug_assert!(bits <= 64);
+    if bits == 64 {
+        !0u64
+    } else {
+        (1u64 << bits) - 1
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1494,7 +1394,13 @@ mod tests {
 
         for (i, &v) in vals.iter().enumerate() {
             let idx = ef.upper_bound(v);
-            assert_eq!(idx, i + 1, "upper_bound({}) should return index {}", v, i + 1);
+            assert_eq!(
+                idx,
+                i + 1,
+                "upper_bound({}) should return index {}",
+                v,
+                i + 1
+            );
         }
     }
 
@@ -1532,7 +1438,7 @@ mod tests {
         // Test values before first
         assert_eq!(ef.lower_bound(0), 0);
         assert_eq!(ef.upper_bound(0), 0);
-        
+
         let first = vals[0];
         // Test a value less than first
         if first > 0 {
@@ -1560,9 +1466,7 @@ mod tests {
 
     #[test]
     fn test_duplicate_values() {
-        let vals = vec![
-            10u128, 10, 10, 20, 20, 30, 30, 30, 30, 40, 50, 50, 50,
-        ];
+        let vals = vec![10u128, 10, 10, 20, 20, 30, 30, 30, 30, 40, 50, 50, 50];
         let ef = EliasFanoU128::build(&vals);
 
         // Test lower_bound: should point to first occurrence
@@ -1596,7 +1500,8 @@ mod tests {
                 // The candidate range should be a superset that contains the truth
                 // Allow for small off-by-one errors in edge cases
                 let covers = s <= truth && truth < e;
-                let close = (truth as i64 - s as i64).abs() <= 1 && (truth as i64 - e as i64).abs() <= 1;
+                let close =
+                    (truth as i64 - s as i64).abs() <= 1 && (truth as i64 - e as i64).abs() <= 1;
                 assert!(
                     covers || close,
                     "lb candidate [{}, {}) must cover or be close to truth {} for x={}",
@@ -1666,7 +1571,10 @@ mod tests {
                     assert!(
                         val_h < h,
                         "value at index {} should have high < {}: value={}, high={}",
-                        i, h, val, val_h
+                        i,
+                        h,
+                        val,
+                        val_h
                     );
                 }
             }
@@ -1677,7 +1585,10 @@ mod tests {
                     assert!(
                         val_h > h,
                         "value at index {} should have high > {}: value={}, high={}",
-                        i, h, val, val_h
+                        i,
+                        h,
+                        val,
+                        val_h
                     );
                 }
             }
@@ -1726,9 +1637,23 @@ mod tests {
             let mid = v1 + (v2 - v1) / 2;
             // mid is between v1 and v2, so lower_bound should point to v2's index (i+1)
             let truth_lb = vals.partition_point(|&v| v < mid);
-            assert_eq!(ef.lower_bound(mid), truth_lb, "lower_bound({}) between 2^{} and 2^{}", mid, i, i+1);
+            assert_eq!(
+                ef.lower_bound(mid),
+                truth_lb,
+                "lower_bound({}) between 2^{} and 2^{}",
+                mid,
+                i,
+                i + 1
+            );
             let truth_ub = vals.partition_point(|&v| v <= mid);
-            assert_eq!(ef.upper_bound(mid), truth_ub, "upper_bound({}) between 2^{} and 2^{}", mid, i, i+1);
+            assert_eq!(
+                ef.upper_bound(mid),
+                truth_ub,
+                "upper_bound({}) between 2^{} and 2^{}",
+                mid,
+                i,
+                i + 1
+            );
         }
     }
 
@@ -1833,7 +1758,11 @@ mod tests {
             assert!(
                 b0 <= i && i < b1,
                 "value at index {} (high={}) should be in bucket {} range [{}, {})",
-                i, h, h, b0, b1
+                i,
+                h,
+                h,
+                b0,
+                b1
             );
         }
 

@@ -10,3 +10,5 @@ async-trait = "0.1.87"
 anyhow = "1.0"
 bytes = "1.5"
 thiserror = "2.0"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+uuid = { version = "1.14", features = ["v4"] }

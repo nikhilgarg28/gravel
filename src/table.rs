@@ -1,21 +1,14 @@
-use crate::error::{GravelError, GravelResult, InternalError};
-use crate::memtable::Memtable;
-use crate::options::DBOptions;
-use anyhow::{Context, Result};
+use crate::error::GravelResult;
+use crate::utils;
+use anyhow::Result;
 use bytes::Bytes;
-use std::collections::HashMap;
-use std::collections::VecDeque;
-use std::io::SeekFrom;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::fs;
-use tokio::fs::File;
 use tokio::io::AsyncReadExt;
-use tokio::io::AsyncSeekExt;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TableId(u64);
@@ -31,216 +24,143 @@ impl TableId {
         self.0
     }
 }
-
 #[async_trait::async_trait]
-pub trait Table: Send + Sync {
-    async fn get(&self, key: &Bytes) -> GravelResult<Option<Bytes>>;
-    async fn store(&self, key: Bytes, value: Value) -> GravelResult<()>;
-    async fn set(&self, key: Bytes, value: Bytes) -> GravelResult<()> {
-        self.store(key, Value::Data(value)).await
-    }
-    async fn delete(&self, key: Bytes) -> GravelResult<()> {
-        self.store(key, Value::Tombstone).await
-    }
-    async fn seal(&self) -> GravelResult<Arc<dyn ROTable>>;
+pub trait ROTable: Send + Sync {
+    /// Get value for (key, ordinal), returning the raw Value (may be tombstone or expired)
+    async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Value>>;
+
+    /// Scan entries of a key within ordinal range [o_min, o_max] (both inclusive)
+    /// Returns vector of (ordinal, value) pairs sorted by ordinal
+    /// Values may be tombstones or expired - caller is responsible for filtering
+    /// limit: optional maximum number of results to return
+    async fn scan(
+        &self,
+        key: &Bytes,
+        o_min: u64,
+        o_max: u64,
+        limit: Option<usize>,
+    ) -> GravelResult<Vec<(u64, Value)>>;
+
+    /// Get the table id
     fn id(&self) -> TableId;
 }
 
 #[async_trait::async_trait]
-pub trait ROTable: Send + Sync {
-    async fn get(&self, key: &Bytes) -> GravelResult<Option<Bytes>>;
-}
+pub trait Table: Send + Sync {
+    /// Get the table id
+    fn id(&self) -> TableId;
 
-pub struct DB {
-    id: TableId,
-    lock: Arc<RwLock<()>>,
-    active: Arc<RwLock<Memtable>>,
-    sealed: Arc<RwLock<VecDeque<Memtable>>>, // newest is at index 0
-    tables: Arc<RwLock<VecDeque<Arc<dyn ROTable>>>>, // newest is at index 0
-    options: DBOptions,
-    persistence_tx: mpsc::Sender<(TableId, TableId)>, // (memtable_id, gravel_table_id)
-    persistence_rx: mpsc::Receiver<(TableId, TableId)>, // (memtable_id, gravel_table_id)
-}
+    /// Apply a batch of write operations atomically
+    async fn update(&self, batch: WriteBatch) -> GravelResult<()>;
 
-impl DB {
-    /// Create a new DB instance
-    pub async fn open(options: DBOptions) -> Result<Self> {
-        let (persistence_tx, persistence_rx) = mpsc::channel(100);
-        let dir = options.data_dir.clone();
-        // TODO: read/open manifest files
-        Ok(DB {
-            id: TableId::new(),
-            lock: Arc::new(RwLock::new(())),
-            active: Arc::new(RwLock::new(Memtable::open(TableId::new(), dir).await?)),
-            sealed: Arc::new(RwLock::new(VecDeque::new())),
-            tables: Arc::new(RwLock::new(VecDeque::new())),
-            options,
-            persistence_tx,
-            persistence_rx,
-        })
-    }
-
-    /// Start the background task that listens for completed persistence tasks
-    pub fn start_persistence_listener(mut self) -> tokio::task::JoinHandle<()> {
-        let sealed = self.sealed.clone();
-        let tables = self.tables.clone();
-        let data_dir = self.options.data_dir.clone();
-
-        tokio::spawn(async move {
-            while let Some((memtable_id, gravel_table_id)) = self.persistence_rx.recv().await {
-                // Get WAL path before removing the memtable
-                let wal_path = {
-                    let sealed_guard = sealed.read().await;
-                    sealed_guard
-                        .iter()
-                        .find(|m| m.id() == memtable_id)
-                        .map(|m| m.wal().path().clone())
-                };
-
-                // Load the GravelTable
-                match GravelTable::open(gravel_table_id, data_dir.clone()).await {
-                    Ok(gravel_table) => {
-                        // Add to tables
-                        let mut tables_guard = tables.write().await;
-                        tables_guard.push_front(Arc::new(gravel_table) as Arc<dyn ROTable>);
-                        drop(tables_guard);
-
-                        // Remove the Memtable from sealed
-                        let mut sealed_guard = sealed.write().await;
-                        sealed_guard.retain(|m| m.id() != memtable_id);
-                        drop(sealed_guard);
-
-                        // Delete WAL file if found
-                        if let Some(wal_path) = wal_path {
-                            if let Err(e) = fs::remove_file(&*wal_path).await {
-                                eprintln!("Failed to delete WAL file {:?}: {}", wal_path, e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "Failed to open GravelTable {}: {}",
-                            gravel_table_id.as_u64(),
-                            e
-                        );
-                    }
-                }
-            }
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl Table for DB {
-    fn id(&self) -> TableId {
-        self.id
-    }
-    async fn get(&self, key: &Bytes) -> GravelResult<Option<Bytes>> {
-        let _lock = self.lock.read().await;
-
-        // Check active memtable
-        let active_guard = self.active.read().await;
-        match active_guard.get(key).await {
-            Err(e) => return Err(e),
-            Ok(Some(value)) => return Ok(Some(value)),
-            Ok(None) => (),
-        }
-        drop(active_guard);
-
-        // Check sealed memtables
-        let sealed_guard = self.sealed.read().await;
-        for memtable in sealed_guard.iter() {
-            match memtable.get(key).await {
-                Err(e) => return Err(e),
-                Ok(Some(value)) => return Ok(Some(value)),
-                Ok(None) => (),
-            }
-        }
-        drop(sealed_guard);
-
-        // Check gravel tables
-        let tables_guard = self.tables.read().await;
-        for table in tables_guard.iter() {
-            match table.get(key).await {
-                Err(e) => return Err(e),
-                Ok(Some(value)) => return Ok(Some(value)),
-                Ok(None) => (),
-            }
-        }
-        drop(tables_guard);
-
-        Ok(None)
-    }
-    async fn store(&self, key: Bytes, value: Value) -> GravelResult<()> {
-        let _lock = self.lock.write().await;
-
-        // Check throttling: count active + sealed memtables
-        let sealed_guard = self.sealed.read().await;
-        let open_memtables = 1 + sealed_guard.len(); // 1 for active
-        if open_memtables >= self.options.max_memtables {
-            return Err(GravelError::WritesThrottled {
-                max_memtables: self.options.max_memtables,
-            });
-        }
-        drop(sealed_guard);
-
-        let mut active_guard = self.active.write().await;
-        let current_size = active_guard.size().await;
-        let max_size = self.options.max_memtable_size;
-        let new_size = current_size + key.len() as u64 + value.size();
-        active_guard.store(key, value).await?;
-        if new_size > max_size {
-            // Seal the current active memtable
-            let old_memtable = std::mem::replace(
-                &mut *active_guard,
-                Memtable::open(TableId::new(), self.options.data_dir.clone()).await?,
-            );
-
-            // Mark as sealed and add to sealed queue
-            let sealed_memtable = old_memtable.seal().await?;
-            let memtable_id = sealed_memtable.id();
-            let mut sealed_guard = self.sealed.write().await;
-            sealed_guard.push_front(sealed_memtable);
-            drop(sealed_guard);
-
-            // Spawn background task to persist
-            let memtable_for_persist = self.sealed.read().await.front().unwrap().clone();
-            let persistence_tx = self.persistence_tx.clone();
-            let data_dir = self.options.data_dir.clone();
-
-            tokio::spawn(async move {
-                match memtable_for_persist.persist(data_dir).await {
-                    Ok(gravel_table_id) => {
-                        if let Err(e) = persistence_tx.send((memtable_id, gravel_table_id)).await {
-                            eprintln!("Failed to send persistence result: {}", e);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Failed to persist Memtable {}: {}", memtable_id.as_u64(), e);
-                    }
-                }
-            });
-        }
-
-        Ok(())
-    }
-    async fn seal(&self) -> GravelResult<Arc<dyn ROTable>> {
-        todo!()
-    }
+    async fn seal(&self) -> GravelResult<Arc<dyn ROTable>>;
 }
 
 #[derive(Debug, Clone)]
 pub enum Value {
     Tombstone,
-    Data(Bytes),
+    Data {
+        bytes: Bytes,
+        expiry: Option<std::num::NonZeroU32>, // expiry is UTC timestamp in seconds
+    },
 }
 
 impl Value {
     pub fn size(&self) -> u64 {
         match self {
-            Value::Data(data) => data.len() as u64 + 1,
+            Value::Data { bytes, .. } => bytes.len() as u64 + 1 + 4, // +4 for expiry timestamp
             Value::Tombstone => 1,
         }
+    }
+
+    /// Check if value is expired (returns true if expired or None if no expiry)
+    pub fn is_expired(&self) -> bool {
+        match self {
+            Value::Tombstone => false,
+            Value::Data { expiry, .. } => {
+                if let Some(exp) = expiry {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as u32;
+                    now >= exp.get()
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Get the data bytes, returning None if tombstone or expired
+    pub fn data(&self) -> Option<Bytes> {
+        match self {
+            Value::Tombstone => None,
+            Value::Data { bytes, .. } if self.is_expired() => None,
+            Value::Data { bytes, .. } => Some(bytes.clone()),
+        }
+    }
+
+    /// Check if this value represents an existing entry (even if tombstone or expired)
+    /// This is used to determine if an entry exists in a level, regardless of its state
+    pub fn is_entry(&self) -> bool {
+        match self {
+            Value::Tombstone => true,   // Tombstone is still an entry
+            Value::Data { .. } => true, // Data is an entry (even if expired)
+        }
+    }
+}
+
+/// Write batch for atomic multi-operation updates
+pub struct WriteBatch {
+    pub(crate) operations: Vec<(Bytes, u64, Value)>, // (key, ordinal, value)
+}
+
+impl WriteBatch {
+    pub fn new() -> Self {
+        Self {
+            operations: Vec::new(),
+        }
+    }
+
+    /// Add a set operation with optional TTL (in seconds from now)
+    pub fn set(&mut self, key: Bytes, ordinal: u64, value: Bytes, ttl_seconds: Option<u32>) {
+        let expiry = ttl_seconds.and_then(|ttl| {
+            let expiry_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as u32
+                + ttl;
+            std::num::NonZeroU32::new(expiry_secs)
+        });
+        self.operations.push((
+            key,
+            ordinal,
+            Value::Data {
+                bytes: value,
+                expiry,
+            },
+        ));
+    }
+
+    /// Add a delete operation (tombstone)
+    pub fn delete(&mut self, key: Bytes, ordinal: u64) {
+        self.operations.push((key, ordinal, Value::Tombstone));
+    }
+
+    /// Get the number of operations in the batch
+    pub fn len(&self) -> usize {
+        self.operations.len()
+    }
+
+    /// Check if batch is empty
+    pub fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
+}
+
+impl Default for WriteBatch {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -248,18 +168,59 @@ pub struct GravelTable {
     id: TableId,
     path: PathBuf,
     // In a real implementation, this would have an index or mmap'd data
-    data: Arc<RwLock<HashMap<Bytes, Value>>>,
+    // Key is (partition, hash(key), key, ordinal) tuple for BTreeMap ordering
+    data: Arc<RwLock<BTreeMap<(u64, u64, Bytes, u64), Value>>>,
 }
 
 #[async_trait::async_trait]
 impl ROTable for GravelTable {
-    async fn get(&self, key: &Bytes) -> GravelResult<Option<Bytes>> {
+    async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Value>> {
+        // Note: GravelTable needs num_partitions to compute partition
+        // For now, we'll use a default or store it in the table
+        // TODO: store num_partitions in GravelTable or pass it in
+        let num_partitions = 64; // Default, should be stored in table metadata
+        let partition = utils::partition(key, num_partitions);
+        let key_hash = utils::hash(key);
+        let map_key = (partition, key_hash, key.clone(), ordinal);
         let data_guard = self.data.read().await;
-        match data_guard.get(key) {
-            Some(Value::Data(data)) => Ok(Some(data.clone())),
-            Some(Value::Tombstone) => Ok(None), // Tombstone means deleted
-            None => Ok(None),
+        Ok(data_guard.get(&map_key).cloned())
+    }
+
+    async fn scan(
+        &self,
+        key: &Bytes,
+        o_min: u64,
+        o_max: u64,
+        limit: Option<usize>,
+    ) -> GravelResult<Vec<(u64, Value)>> {
+        // Note: GravelTable needs num_partitions to compute partition
+        // TODO: store num_partitions in GravelTable or pass it in
+        let num_partitions = 64; // Default, should be stored in table metadata
+        let partition = utils::partition(key, num_partitions);
+        let key_hash = utils::hash(key);
+        let data_guard = self.data.read().await;
+        let mut results: Vec<(u64, Value)> = Vec::new();
+
+        // Use range query on BTreeMap: (partition, key_hash, key, o_min) to (partition, key_hash, key, o_max)
+        let start_key = (partition, key_hash, key.clone(), o_min);
+        let end_key = (partition, key_hash, key.clone(), o_max);
+
+        // BTreeMap range: start_key (inclusive) to end_key (inclusive)
+        for ((_, _, _, ord), value) in data_guard.range(start_key..=end_key) {
+            results.push((*ord, value.clone()));
+            // Apply limit if specified
+            if let Some(limit) = limit {
+                if results.len() >= limit {
+                    break;
+                }
+            }
         }
+
+        Ok(results)
+    }
+
+    fn id(&self) -> TableId {
+        self.id
     }
 }
 
@@ -269,28 +230,49 @@ impl GravelTable {
         let mut file = fs::File::open(&path).await?;
 
         // TODO: replace with proper file format based parsing
-        let mut data = HashMap::new();
+        let mut data = BTreeMap::new();
 
         // Read all entries from the file
-        // first read the number of entries
+        // Format: num_entries, then for each entry:
+        //   - partition (u64)
+        //   - key_len (u64)
+        //   - key_bytes
+        //   - ordinal (u64)
+        //   - value_type (u8)
+        //   - value (if not tombstone)
         let num_entries = file.read_u64_le().await?;
         for _ in 0..num_entries {
-            // Read key length
+            // Read partition
+            let partition = file.read_u64_le().await?;
+
+            // Read key
             let key_len = file.read_u64_le().await?;
             let mut key_buf = vec![0u8; key_len as usize];
             file.read_exact(&mut key_buf).await?;
             let key = Bytes::from(key_buf);
+
+            // Read ordinal
+            let ordinal = file.read_u64_le().await?;
+
             // Read value type
             let value_type = file.read_u8().await?;
             let value = if value_type == 0 {
                 Value::Tombstone
             } else {
+                // Read expiry (0 means no expiry) - must match write order
+                let expiry_raw = file.read_u32_le().await?;
+                let expiry = std::num::NonZeroU32::new(expiry_raw);
                 let value_len = file.read_u64_le().await?;
                 let mut value_buf = vec![0u8; value_len as usize];
                 file.read_exact(&mut value_buf).await?;
-                Value::Data(Bytes::from(value_buf))
+                Value::Data {
+                    bytes: Bytes::from(value_buf),
+                    expiry,
+                }
             };
-            data.insert(key, value);
+
+            let key_hash = utils::hash(&key);
+            data.insert((partition, key_hash, key, ordinal), value);
         }
 
         Ok(GravelTable {

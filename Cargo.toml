@@ -12,3 +12,8 @@ bytes = "1.5"
 thiserror = "2.0"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 uuid = { version = "1.14", features = ["v4"] }
+zstd = "0.13"
+memmap2 = "0.9"
+tempfile = "3.10"
+
+[dev-dependencies]

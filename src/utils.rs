@@ -13,7 +13,7 @@ pub fn partition(key: &[u8], modulo: u64) -> u64 {
     // xor lower 32 bits with higher 32 bits and vice versa
     let lower = h & 0xffffffff;
     let higher = h >> 32;
-    let phash = h ^ ((higher << 32) | lower);
+    let phash = h ^ higher ^ (lower << 32);
     phash % modulo
 }
 

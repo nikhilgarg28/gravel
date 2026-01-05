@@ -238,9 +238,9 @@ impl Table for Memtable {
 
 // A read-only view of a sealed Memtable
 pub struct ROMemtable {
-    id: TableId,
-    num_partitions: u64,
-    data: BTreeMap<(u64, u64, Bytes, u64), Value>,
+    pub id: TableId,
+    pub num_partitions: u64,
+    pub data: BTreeMap<(u64, u64, Bytes, u64), Value>,
 }
 impl ROMemtable {
     pub fn inner(&self) -> &BTreeMap<(u64, u64, Bytes, u64), Value> {

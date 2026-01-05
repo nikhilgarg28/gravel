@@ -15,7 +15,9 @@
 //!   - superblock position and its 8 sub-deltas stored together in one struct,
 //!     so reading blocks[s] pulls sub-deltas in the same cache line.
 
+use anyhow::Context;
 use std::io;
+use std::io::Cursor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 const SUPER: usize = 512; // zeros per superblock
@@ -35,6 +37,7 @@ pub struct EliasFanoU128 {
 
 impl EliasFanoU128 {
     pub fn build(sorted: &[u128]) -> Self {
+        println!("building ef with sorted: {:?}", sorted);
         let n = sorted.len();
         if n == 0 {
             return Self {
@@ -100,6 +103,7 @@ impl EliasFanoU128 {
         &self,
         writer: &mut BufWriter<W>,
     ) -> io::Result<usize> {
+        // println!("writing ef: {:?}", self);
         let mut bytes_written = 0;
 
         // Write header: n, l, low_mask, max_hi
@@ -148,10 +152,48 @@ impl EliasFanoU128 {
         let max_hi = u64::from_le_bytes(buf);
 
         // Read BitVecSelect0
-        let highs = BitVecSelect0::read(reader).await?;
+        let highs = BitVecSelect0::read(reader)
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
         // Read PackedLows
-        let lows = PackedBitmap::read(reader).await?;
+        let lows = PackedBitmap::read(reader)
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+        Ok(Self {
+            n,
+            l,
+            low_mask,
+            max_hi,
+            lows,
+            highs,
+        })
+    }
+
+    /// Read an Elias-Fano structure from a slice (for mmap).
+    pub fn read_from_slice(reader: &mut Cursor<&[u8]>) -> anyhow::Result<Self> {
+        // Read header
+        let mut buf = [0u8; 8];
+        std::io::Read::read_exact(reader, &mut buf).context("error reading n")?;
+        let n = u64::from_le_bytes(buf) as usize;
+
+        let mut l_buf = [0u8; 4];
+        std::io::Read::read_exact(reader, &mut l_buf).context("error reading l")?;
+        let l = u32::from_le_bytes(l_buf);
+
+        let mut buf128 = [0u8; 16];
+        std::io::Read::read_exact(reader, &mut buf128).context("error reading low_mask")?;
+        let low_mask = u128::from_le_bytes(buf128);
+
+        std::io::Read::read_exact(reader, &mut buf).context("error reading max_hi")?;
+        let max_hi = u64::from_le_bytes(buf);
+
+        // Read BitVecSelect0
+        let highs = BitVecSelect0::read_sync(reader).context("error reading highs")?;
+
+        // Read PackedLows
+        let lows = PackedBitmap::read_sync(reader).context("error reading lows")?;
 
         Ok(Self {
             n,
@@ -180,6 +222,7 @@ impl EliasFanoU128 {
         } else {
             self.highs.select0_pair_adjacent(hu)
         };
+        // println!("hu: {}, z_prev: {}, z_end: {}", hu, z_prev, z_end);
 
         let start = if hu == 0 { 0 } else { z_prev - (hu - 1) };
         let end = z_end - hu;
@@ -203,6 +246,7 @@ impl EliasFanoU128 {
         }
 
         let (b0, b1) = self.bucket_range_by_high(h);
+        // println!("bucket range by high: {:?}, {:?}", b0, b1);
         if b1.saturating_sub(b0) <= SMALL_BUCKET {
             return (b0, b1);
         }
@@ -570,6 +614,27 @@ impl PackedBitmap {
 
         Ok(Self { l, n, data })
     }
+
+    fn read_sync(reader: &mut Cursor<&[u8]>) -> io::Result<Self> {
+        let mut buf = [0u8; 8];
+
+        std::io::Read::read_exact(reader, &mut buf[..4])?;
+        let l = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+
+        std::io::Read::read_exact(reader, &mut buf)?;
+        let n = u64::from_le_bytes(buf) as usize;
+
+        std::io::Read::read_exact(reader, &mut buf)?;
+        let data_len = u64::from_le_bytes(buf) as usize;
+
+        let mut data = Vec::with_capacity(data_len);
+        for _ in 0..data_len {
+            std::io::Read::read_exact(reader, &mut buf)?;
+            data.push(u64::from_le_bytes(buf));
+        }
+
+        Ok(Self { l, n, data })
+    }
 }
 
 /* ---------------- Bitvector + select0 blocks ---------------- */
@@ -632,6 +697,29 @@ impl Select0Block {
             _pad,
         })
     }
+
+    fn read_sync(reader: &mut Cursor<&[u8]>) -> io::Result<Self> {
+        let mut buf = [0u8; 8];
+
+        std::io::Read::read_exact(reader, &mut buf)?;
+        let super_pos = u64::from_le_bytes(buf);
+
+        let mut sub_delta = [0u16; SUBS_PER_SUPER];
+        let mut buf16 = [0u8; 2];
+        for i in 0..SUBS_PER_SUPER {
+            std::io::Read::read_exact(reader, &mut buf16)?;
+            sub_delta[i] = u16::from_le_bytes(buf16);
+        }
+
+        std::io::Read::read_exact(reader, &mut buf16)?;
+        let _pad = u16::from_le_bytes(buf16);
+
+        Ok(Self {
+            super_pos,
+            sub_delta,
+            _pad,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -659,7 +747,7 @@ impl BitVecSelect0Builder {
     #[inline]
     fn set1(&mut self, bit: usize) {
         assert!(bit < self.len_bits);
-        self.words[bit >> 6] |= low_mask_u64(bit & 63);
+        self.words[bit >> 6] |= 1u64 << (bit & 63);
     }
 
     fn finish(self) -> BitVecSelect0 {
@@ -978,6 +1066,44 @@ impl BitVecSelect0 {
         let mut blocks = Vec::with_capacity(blocks_len);
         for _ in 0..blocks_len {
             blocks.push(Select0Block::read(reader).await?);
+        }
+
+        Ok(Self {
+            len_bits,
+            words,
+            prefix_ones,
+            blocks,
+        })
+    }
+
+    fn read_sync(reader: &mut Cursor<&[u8]>) -> io::Result<Self> {
+        let mut buf = [0u8; 8];
+
+        std::io::Read::read_exact(reader, &mut buf)?;
+        let len_bits = u64::from_le_bytes(buf) as usize;
+
+        std::io::Read::read_exact(reader, &mut buf)?;
+        let words_len = u64::from_le_bytes(buf) as usize;
+        let mut words = Vec::with_capacity(words_len);
+        for _ in 0..words_len {
+            std::io::Read::read_exact(reader, &mut buf)?;
+            words.push(u64::from_le_bytes(buf));
+        }
+
+        std::io::Read::read_exact(reader, &mut buf)?;
+        let prefix_ones_len = u64::from_le_bytes(buf) as usize;
+        let mut prefix_ones = Vec::with_capacity(prefix_ones_len);
+        let mut buf32 = [0u8; 4];
+        for _ in 0..prefix_ones_len {
+            std::io::Read::read_exact(reader, &mut buf32)?;
+            prefix_ones.push(u32::from_le_bytes(buf32));
+        }
+
+        std::io::Read::read_exact(reader, &mut buf)?;
+        let blocks_len = u64::from_le_bytes(buf) as usize;
+        let mut blocks = Vec::with_capacity(blocks_len);
+        for _ in 0..blocks_len {
+            blocks.push(Select0Block::read_sync(reader)?);
         }
 
         Ok(Self {
@@ -1815,6 +1941,15 @@ mod tests {
         assert_eq!(ef.lower_bound(42), 0);
         assert_eq!(ef.upper_bound(42), 50);
         assert_eq!(ef.lower_bound(43), 50);
+    }
+
+    #[test]
+    fn test_candidate_range_eq_exact_single_value() {
+        let n = 1;
+        let vals: Vec<u128> = vec![n];
+        let ef = EliasFanoU128::build(&vals);
+
+        assert_eq!(ef.candidate_range_eq(n), (0, 1));
     }
 
     #[test]

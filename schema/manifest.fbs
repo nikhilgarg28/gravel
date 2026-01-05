@@ -1,0 +1,24 @@
+// FlatBuffers schema for Gravel DB manifest
+// This schema defines the on-disk format for the DB manifest
+
+namespace flat.manifest;
+
+table DBOptions {
+    data_dir: string;
+    max_memtables: uint32;
+    max_memtable_size: uint64;
+    num_partitions: uint64;
+    wal_fsync_interval_ms: uint64; // 0 = None
+}
+
+table Manifest {
+    version: uint32;
+    options: DBOptions;
+    table_ids: [uint64];
+    active_memtable_id: uint64; // 0 = None
+    sealed_memtable_ids: [uint64];
+    cumulative_crc32: uint32;
+}
+
+root_type Manifest;
+

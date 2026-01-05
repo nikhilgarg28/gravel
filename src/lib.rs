@@ -2,6 +2,8 @@ mod db;
 mod disk;
 mod ef;
 mod error;
+mod generated;
+mod manifest;
 mod memtable;
 mod options;
 mod table;

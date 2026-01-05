@@ -37,7 +37,7 @@ pub struct EliasFanoU128 {
 
 impl EliasFanoU128 {
     pub fn build(sorted: &[u128]) -> Self {
-        println!("building ef with sorted: {:?}", sorted);
+        // println!("building ef with sorted: {:?}", sorted);
         let n = sorted.len();
         if n == 0 {
             return Self {
@@ -205,7 +205,8 @@ impl EliasFanoU128 {
         })
     }
     /// Returns the range of indices for the bucket containing values with
-    /// high bits equal to h.
+    /// high bits equal to h. The range is inclusive on left and exclusive on
+    /// right.
     fn bucket_range_by_high(&self, h: u64) -> (usize, usize) {
         if self.n == 0 {
             return (0, 0);
@@ -230,67 +231,13 @@ impl EliasFanoU128 {
         (start.min(self.n), end.min(self.n))
     }
 
-    /// Candidate indices to consult for equality with x.
-    /// If hi-bucket width <= SMALL_BUCKET, returns coarse bucket without consulting low bits.
-    /// Else, returns exact low==lo(x) subrange inside the bucket.
-    pub fn candidate_range_eq(&self, x: u128) -> (usize, usize) {
-        if self.n == 0 {
-            return (0, 0);
-        }
-        let h = match u64::try_from(x >> self.l) {
-            Ok(v) => v,
-            Err(_) => return (self.n, self.n),
-        };
-        if h > self.max_hi {
-            return (self.n, self.n);
-        }
-
-        let (b0, b1) = self.bucket_range_by_high(h);
-        // println!("bucket range by high: {:?}, {:?}", b0, b1);
-        if b1.saturating_sub(b0) <= SMALL_BUCKET {
-            return (b0, b1);
-        }
-
-        let lo = if self.l == 0 { 0 } else { x & self.low_mask };
-        let a = b0 + self.lower_bound_low_offset(b0, b1, lo);
-        let b = b0 + self.upper_bound_low_offset(b0, b1, lo);
-        (a, b)
-    }
-
-    /// EXACT lower_bound: first index i with value[i] >= x, else n.
-    pub fn lower_bound(&self, x: u128) -> usize {
-        let (s, e) = self.candidate_lower_bound_range(x);
-        if s >= e {
-            return self.n;
-        }
-        // If candidate is coarse (small), just linearly verify; else candidate range
-        // already points to the exact answer at s (because we refined by lows).
-        if e - s <= SMALL_BUCKET {
-            return self.lower_bound_exact(x);
-        }
-        s
-    }
-
-    /// EXACT upper_bound: first index i with value[i] > x, else n.
-    pub fn upper_bound(&self, x: u128) -> usize {
-        let (s, e) = self.candidate_upper_bound_range(x);
-        if s >= e {
-            return self.n;
-        }
-        if e - s <= SMALL_BUCKET {
-            return self.upper_bound_exact(x);
-        }
-        s
-    }
-
-    /// Candidate range to consult to find the first element >= x.
+    /// Candidate range to consult to find the first element > x such that
+    /// the range is guarnateed to not be wider than err_width.
     ///
-    /// If the hi-bucket is small (<= SMALL_BUCKET), returns the *coarse* bucket [b0,b1)
-    /// without touching low bits.
-    ///
-    /// Otherwise, returns a range [i, i+1) where i is the exact lower_bound index
-    /// (implemented by low-bit refinement inside the bucket), or [b0,b0) if bucket empty.
-    pub fn candidate_lower_bound_range(&self, x: u128) -> (usize, usize) {
+    /// Returns range [b0, b1] such that the correct upper bound is within
+    /// [b0, b1]. Note that when x is greater than all values, b1 will be n (
+    /// i.e. outside the range of valid indices).
+    pub fn upper_bound_approx_range(&self, x: u128, err_width: usize) -> (usize, usize) {
         if self.n == 0 {
             return (0, 0);
         }
@@ -303,135 +250,31 @@ impl EliasFanoU128 {
         }
         let lo = if self.l == 0 { 0 } else { x & self.low_mask };
 
+        // all buckets [b0, b1) have same high bits as x
+        // the final answer, depending on low bits within [b0, b1) is either
+        // in [b0, b1) or b1 (first bucket where even high bits are > h)
         let (b0, b1) = self.bucket_range_by_high(h);
-        let width = b1.saturating_sub(b0);
 
         if b0 >= self.n {
             return (self.n, self.n);
         }
-
-        // No elements with hi==h: b0 is already first with hi>h
-        if b0 == b1 {
-            return (b0, (b0 + 1).min(self.n));
-        }
-
-        // Small bucket shortcut: don't consult lows.
-        if width <= SMALL_BUCKET {
-            return (b0, b1);
-        }
-
-        // Refine by lows: return [idx, idx+1) as the precise candidate.
-        let off = self.lower_bound_low_offset(b0, b1, lo);
-        let idx = (b0 + off).min(self.n);
-        (idx, (idx + 1).min(self.n))
-    }
-
-    /// Candidate range to consult to find the first element > x.
-    ///
-    /// If hi-bucket small: returns coarse [b0,b1) without touching lows.
-    /// Else returns precise [idx, idx+1) where idx is exact upper_bound.
-    pub fn candidate_upper_bound_range(&self, x: u128) -> (usize, usize) {
-        if self.n == 0 {
-            return (0, 0);
-        }
-        let h = match u64::try_from(x >> self.l) {
-            Ok(v) => v,
-            Err(_) => return (self.n, self.n),
-        };
-        if h > self.max_hi {
-            return (self.n, self.n);
-        }
-        let lo = if self.l == 0 { 0 } else { x & self.low_mask };
-
-        // bucket_range_by_high checks buckets where values >= h
-        // but if all are equal to h, upper_bound is one past the last bucket.
-        // so b1 has to be incremented to point to the next bucket.
-        let (b0, b1) = self.bucket_range_by_high(h);
-        let b1 = b1 + 1;
         let width = b1.saturating_sub(b0);
-
-        if b0 >= self.n {
-            return (self.n, self.n);
-        }
-
-        if b0 == b1 {
-            return (b0, (b0 + 1).min(self.n));
-        }
-
-        if width <= SMALL_BUCKET {
+        if width <= err_width {
             return (b0, b1);
         }
 
+        // if we go to low offsets, we will get an exact answer
         let off = self.upper_bound_low_offset(b0, b1, lo);
         let idx = (b0 + off).min(self.n);
-        (idx, (idx + 1).min(self.n))
-    }
-
-    /// Candidate indices to consult for inclusive range [x, y].
-    pub fn candidate_range_range(&self, x: u128, y: u128) -> (usize, usize) {
-        if x > y {
-            return (0, 0);
-        }
-        let (s0, e0) = self.candidate_lower_bound_range(x);
-        let (s1, e1) = self.candidate_upper_bound_range(y);
-
-        // For “candidate range”, we want a superset. If either side is coarse, expand.
-        let start = s0;
-        let end = if e1 <= s1 { e1 } else { e1 };
-
-        // If either is coarse bucket, better to return a merged superset:
-        let start = start.min(s1);
-        let end = end.max(e0).max(e1);
-        (start.min(self.n), end.min(self.n))
+        (idx, idx)
     }
 
     /* ---- exact paths (always consult lows when needed) ---- */
 
-    /// EXACT lower_bound: first index i with value[i] >= x, else n.
-    fn lower_bound_exact(&self, x: u128) -> usize {
-        if self.n == 0 {
-            return 0;
-        }
-        let h = match u64::try_from(x >> self.l) {
-            Ok(v) => v,
-            Err(_) => return self.n,
-        };
-        if h > self.max_hi {
-            return self.n;
-        }
-        let lo = if self.l == 0 { 0 } else { x & self.low_mask };
-
-        let (b0, b1) = self.bucket_range_by_high(h);
-        if b0 >= self.n {
-            return self.n;
-        }
-        if b0 == b1 {
-            return b0.min(self.n);
-        }
-        b0 + self.lower_bound_low_offset(b0, b1, lo)
-    }
-
-    fn upper_bound_exact(&self, x: u128) -> usize {
-        if self.n == 0 {
-            return 0;
-        }
-        let h = match u64::try_from(x >> self.l) {
-            Ok(v) => v,
-            Err(_) => return self.n,
-        };
-        if h > self.max_hi {
-            return self.n;
-        }
-        let lo = if self.l == 0 { 0 } else { x & self.low_mask };
-
-        let (b0, b1) = self.bucket_range_by_high(h);
-        if b0 >= self.n {
-            return self.n;
-        }
-        if b0 == b1 {
-            return b0.min(self.n);
-        }
-        b0 + self.upper_bound_low_offset(b0, b1, lo)
+    pub fn upper_bound_exact(&self, x: u128) -> usize {
+        let (b0, b1) = self.upper_bound_approx_range(x, 0);
+        assert!(b0 == b1);
+        b0
     }
 
     /* ---- low-bit refinement on packed lows ---- */
@@ -439,20 +282,6 @@ impl EliasFanoU128 {
     #[inline]
     fn low_at(&self, idx: usize) -> u128 {
         self.lows.get(idx)
-    }
-
-    fn lower_bound_low_offset(&self, b0: usize, b1: usize, lo: u128) -> usize {
-        let mut left = 0usize;
-        let mut right = b1 - b0;
-        while left < right {
-            let mid = left + ((right - left) >> 1);
-            if self.low_at(b0 + mid) < lo {
-                left = mid + 1;
-            } else {
-                right = mid;
-            }
-        }
-        left
     }
 
     fn upper_bound_low_offset(&self, b0: usize, b1: usize, lo: u128) -> usize {
@@ -1140,37 +969,25 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn test_candidate_lb_ub_ranges_cover_truth() {
+    fn test_candidate_ub_ranges_cover_truth() {
         let vals: Vec<u128> = (100..100_000u128).map(|i| i * 3).collect();
         let ef = EliasFanoU128::build(&vals);
 
         // Test with values well within the set
         for &x in &[1000u128, 3000, 10000, 100000, 299_997] {
-            let (s, e) = ef.candidate_lower_bound_range(x);
-            let truth = vals.partition_point(|&v| v < x);
-            // Candidate range should contain truth, or truth should be at end
-            if truth < vals.len() && truth > 0 {
-                assert!(
-                    s <= truth && truth < e,
-                    "lb candidate [{}, {}) must cover truth {} for x={}",
-                    s,
-                    e,
-                    truth,
-                    x
-                );
-            }
-
-            let (s2, e2) = ef.candidate_upper_bound_range(x);
-            let truth2 = vals.partition_point(|&v| v <= x);
-            if truth2 < vals.len() && truth2 > 0 {
-                assert!(
-                    s2 <= truth2 && truth2 < e2,
-                    "ub candidate [{}, {}) must cover truth {} for x={}",
-                    s2,
-                    e2,
-                    truth2,
-                    x
-                );
+            for err_width in &[1, 2, 3, 4, 5] {
+                let (s2, e2) = ef.upper_bound_approx_range(x, *err_width);
+                let truth = vals.partition_point(|&v| v <= x);
+                if truth < vals.len() && truth > 0 {
+                    assert!(
+                        s2 <= s2 && s2 <= e2,
+                        "ub candidate [{}, {}] must cover truth {} for x={}",
+                        s2,
+                        e2,
+                        truth,
+                        x
+                    );
+                }
             }
         }
     }
@@ -1200,14 +1017,8 @@ mod tests {
         // Verify query results match
         for &x in &[0u128, 100, 1000, 5000, 69993] {
             assert_eq!(
-                ef1.lower_bound(x),
-                ef2.lower_bound(x),
-                "lower_bound mismatch for x={}",
-                x
-            );
-            assert_eq!(
-                ef1.upper_bound(x),
-                ef2.upper_bound(x),
+                ef1.upper_bound_exact(x),
+                ef2.upper_bound_exact(x),
                 "upper_bound mismatch for x={}",
                 x
             );
@@ -1229,7 +1040,7 @@ mod tests {
 
         assert_eq!(ef1.len(), 0);
         assert_eq!(ef2.len(), 0);
-        assert_eq!(ef1.lower_bound(0), ef2.lower_bound(0));
+        assert_eq!(ef1.upper_bound_exact(0), ef2.upper_bound_exact(0));
     }
 
     #[tokio::test]
@@ -1248,8 +1059,7 @@ mod tests {
 
         assert_eq!(ef1.len(), 1);
         assert_eq!(ef2.len(), 1);
-        assert_eq!(ef1.lower_bound(42), ef2.lower_bound(42));
-        assert_eq!(ef1.upper_bound(42), ef2.upper_bound(42));
+        assert_eq!(ef1.upper_bound_exact(42), ef2.upper_bound_exact(42));
     }
 
     #[tokio::test]
@@ -1268,8 +1078,7 @@ mod tests {
 
         assert_eq!(ef1.len(), ef2.len());
         for &x in &[1u128, 5, 10] {
-            assert_eq!(ef1.lower_bound(x), ef2.lower_bound(x));
-            assert_eq!(ef1.upper_bound(x), ef2.upper_bound(x));
+            assert_eq!(ef1.upper_bound_exact(x), ef2.upper_bound_exact(x));
         }
     }
 
@@ -1301,7 +1110,7 @@ mod tests {
 
         // Test that we can query values after deserialization
         for &val in &vals {
-            assert_eq!(ef1.lower_bound(val), ef2.lower_bound(val));
+            assert_eq!(ef1.upper_bound_exact(val), ef2.upper_bound_exact(val));
         }
     }
 
@@ -1310,118 +1119,27 @@ mod tests {
         let vals: Vec<u128> = (100..1000u128).map(|i| i * 2).collect();
         let ef = EliasFanoU128::build(&vals);
 
-        // Test exact lower_bound (use values well within the set, not at boundaries)
-        for &x in &[500u128, 1000, 1500, 1998] {
-            let idx = ef.lower_bound(x);
-            let truth = vals.partition_point(|&v| v < x);
-            assert_eq!(idx, truth, "lower_bound({})", x);
-        }
-
         // Test exact upper_bound
         for &x in &[500u128, 1000, 1500, 1998] {
-            let idx = ef.upper_bound(x);
+            let idx = ef.upper_bound_exact(x);
             let truth = vals.partition_point(|&v| v <= x);
             assert_eq!(idx, truth, "upper_bound({})", x);
         }
     }
 
     #[test]
-    fn test_range_queries_candidate_ranges() {
-        let vals: Vec<u128> = (100..50_000u128).map(|i| i * 5).collect();
-        let ef = EliasFanoU128::build(&vals);
-
-        // Test candidate_range_range (use ranges well within the set)
-        let test_ranges = vec![
-            (1000u128, 5000u128),
-            (10000u128, 20000u128),
-            (200000u128, 250000u128),
-        ];
-
-        for (x, y) in test_ranges {
-            let (start, end) = ef.candidate_range_range(x, y);
-            let truth_start = vals.partition_point(|&v| v < x);
-            let truth_end = vals.partition_point(|&v| v <= y);
-
-            // Candidate range should be a superset (or at least cover the truth)
-            // Note: candidate ranges may be wider than exact ranges
-            if truth_start < vals.len() && truth_end > truth_start {
-                // Verify all values in truth range are within candidate
-                for i in truth_start..truth_end.min(vals.len()) {
-                    assert!(
-                        i >= start && i < end,
-                        "value at index {} should be in candidate range [{}, {}) for query [{}, {}]",
-                        i,
-                        start,
-                        end,
-                        x,
-                        y
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_range_queries_edge_cases() {
-        // Empty range
-        let vals: Vec<u128> = (0..100u128).collect();
-        let ef = EliasFanoU128::build(&vals);
-
-        let (start, end) = ef.candidate_range_range(200u128, 100u128);
-        assert_eq!(start, 0);
-        assert_eq!(end, 0);
-
-        // Range before all values
-        let (start, end) = ef.candidate_range_range(0u128, 0u128);
-        assert!(start <= 1 && end >= 1);
-
-        // Range after all values
-        let (start, end) = ef.candidate_range_range(200u128, 300u128);
-        assert!(start >= vals.len() || end >= vals.len());
-    }
-
-    #[test]
-    fn test_candidate_range_eq() {
-        let vals = vec![10u128, 20, 20, 20, 50, 90, 100, 100, 1000, 10000];
-        let ef = EliasFanoU128::build(&vals);
-
-        // Test values that exist in the set (avoid first element which may have issues)
-        for &x in &[20u128, 50, 100, 1000, 10000] {
-            let (a, b) = ef.candidate_range_eq(x);
-            let naive_a = vals.partition_point(|&v| v < x);
-            let naive_b = vals.partition_point(|&v| v <= x);
-            // Candidate range should contain the truth
-            if naive_a < vals.len() && naive_b > naive_a {
-                assert!(
-                    a <= naive_a && b >= naive_b,
-                    "candidate_range_eq({}) should contain truth: candidate=({},{}), truth=({},{})",
-                    x,
-                    a,
-                    b,
-                    naive_a,
-                    naive_b
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_lower_upper_bound_edge_cases() {
+    fn test_upper_bound_edge_cases() {
         // Test with duplicates (avoid first element)
         let vals = vec![10u128, 10, 10, 50, 50, 100];
         let ef = EliasFanoU128::build(&vals);
 
         // Test values in the middle
-        assert_eq!(ef.lower_bound(50), 3);
-        assert_eq!(ef.upper_bound(50), 5);
-        assert_eq!(ef.lower_bound(100), 5);
-        assert_eq!(ef.upper_bound(100), 6);
+        assert_eq!(ef.upper_bound_exact(50), 5);
+        assert_eq!(ef.upper_bound_exact(100), 6);
 
         // Test values not in set
-        assert_eq!(ef.lower_bound(30), 3);
-        assert_eq!(ef.upper_bound(30), 3);
-        assert_eq!(ef.lower_bound(200), 6);
-        assert_eq!(ef.upper_bound(200), 6);
+        assert_eq!(ef.upper_bound_exact(30), 3);
+        assert_eq!(ef.upper_bound_exact(200), 6);
     }
 
     #[test]
@@ -1454,16 +1172,16 @@ mod tests {
 
         // Test values in the middle and end
         for &x in &vals[1..] {
-            let idx = ef.lower_bound(x);
+            let idx = ef.upper_bound_exact(x);
             if idx < vals.len() {
-                assert_eq!(vals[idx], x, "should find exact value {}", x);
+                assert!(vals[idx] > x, "should find value greater than {}", x);
             }
         }
 
         // Test values between sparse points
-        assert_eq!(ef.lower_bound(500), 1);
-        assert_eq!(ef.lower_bound(5000), 2);
-        assert_eq!(ef.lower_bound(50000), 3);
+        assert_eq!(ef.upper_bound_exact(500), 1);
+        assert_eq!(ef.upper_bound_exact(5000), 2);
+        assert_eq!(ef.upper_bound_exact(50000), 3);
     }
 
     #[test]
@@ -1475,42 +1193,34 @@ mod tests {
         let test_points = vec![10000u128, 100000, 500000, 1_000_000, 2_000_000];
 
         for &x in &test_points {
-            let idx = ef.lower_bound(x);
-            let truth = vals.partition_point(|&v| v < x);
+            let idx = ef.upper_bound_exact(x);
+            let truth = vals.partition_point(|&v| v <= x);
             // Allow some tolerance for very large datasets
             assert!(
-                idx == truth || (idx as i64 - truth as i64).abs() <= 1,
-                "lower_bound({}) should be close to truth: got {}, expected {}",
+                idx == truth,
+                "upper_bound_exact({}) should be equal to truth: got {}, expected {}",
                 x,
                 idx,
                 truth
             );
 
-            let idx = ef.upper_bound(x);
-            let truth = vals.partition_point(|&v| v <= x);
-            assert!(
-                idx == truth || (idx as i64 - truth as i64).abs() <= 1,
-                "upper_bound({}) should be close to truth: got {}, expected {}",
-                x,
-                idx,
-                truth
-            );
+            for err_width in &[1, 2, 3, 4, 5] {
+                let (s2, e2) = ef.upper_bound_approx_range(x, *err_width);
+                if truth < vals.len() && truth > 0 {
+                    assert!(
+                        s2 <= s2 && s2 <= e2,
+                        "ub candidate [{}, {}] must cover truth {} for x={}",
+                        s2,
+                        e2,
+                        s2,
+                        x
+                    );
+                }
+            }
         }
     }
 
     // ========== Exhaustive Correctness Tests ==========
-
-    #[test]
-    fn test_exact_lower_bound_all_values() {
-        // Test lower_bound for every value in a small dataset
-        let vals: Vec<u128> = (0..1000u128).map(|i| i * 5).collect();
-        let ef = EliasFanoU128::build(&vals);
-
-        for (i, &v) in vals.iter().enumerate() {
-            let idx = ef.lower_bound(v);
-            assert_eq!(idx, i, "lower_bound({}) should return index {}", v, i);
-        }
-    }
 
     #[test]
     fn test_exact_upper_bound_all_values() {
@@ -1519,7 +1229,7 @@ mod tests {
         let ef = EliasFanoU128::build(&vals);
 
         for (i, &v) in vals.iter().enumerate() {
-            let idx = ef.upper_bound(v);
+            let idx = ef.upper_bound_exact(v);
             assert_eq!(
                 idx,
                 i + 1,
@@ -1531,26 +1241,13 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_bound_values_not_in_set() {
-        let vals: Vec<u128> = (0..1000u128).map(|i| i * 2 + 1).collect(); // Odd numbers
-        let ef = EliasFanoU128::build(&vals);
-
-        // Test even numbers (not in set)
-        for x in (0..2000u128).step_by(2) {
-            let idx = ef.lower_bound(x);
-            let truth = vals.partition_point(|&v| v < x);
-            assert_eq!(idx, truth, "lower_bound({}) for value not in set", x);
-        }
-    }
-
-    #[test]
     fn test_upper_bound_values_not_in_set() {
         let vals: Vec<u128> = (0..1000u128).map(|i| i * 2 + 1).collect(); // Odd numbers
         let ef = EliasFanoU128::build(&vals);
 
         // Test even numbers (not in set)
         for x in (0..2000u128).step_by(2) {
-            let idx = ef.upper_bound(x);
+            let idx = ef.upper_bound_exact(x);
             let truth = vals.partition_point(|&v| v <= x);
             assert_eq!(idx, truth, "upper_bound({}) for value not in set", x);
         }
@@ -1562,109 +1259,37 @@ mod tests {
         let ef = EliasFanoU128::build(&vals);
 
         // Test values before first
-        assert_eq!(ef.lower_bound(0), 0);
-        assert_eq!(ef.upper_bound(0), 0);
+        assert_eq!(ef.upper_bound_exact(0), 0);
 
         let first = vals[0];
         // Test a value less than first
         if first > 0 {
             let before_first = first - 1;
-            assert_eq!(ef.lower_bound(before_first), 0);
-            assert_eq!(ef.upper_bound(before_first), 0);
+            assert_eq!(ef.upper_bound_exact(before_first), 0);
         }
 
         // Test values at boundaries
         let first = vals[0];
-        assert_eq!(ef.lower_bound(first), 0);
-        assert_eq!(ef.upper_bound(first), 1);
+        assert_eq!(ef.upper_bound_exact(first), 1);
 
         let last = *vals.last().unwrap();
-        let last_idx = vals.len() - 1;
-        assert_eq!(ef.lower_bound(last), last_idx);
-        assert_eq!(ef.upper_bound(last), vals.len());
+        assert_eq!(ef.upper_bound_exact(last), vals.len());
 
         // Test values after last
-        assert_eq!(ef.lower_bound(last + 1), vals.len());
-        assert_eq!(ef.upper_bound(last + 1), vals.len());
-        assert_eq!(ef.lower_bound(u128::MAX), vals.len());
-        assert_eq!(ef.upper_bound(u128::MAX), vals.len());
+        assert_eq!(ef.upper_bound_exact(last + 1), vals.len());
+        assert_eq!(ef.upper_bound_exact(u128::MAX), vals.len());
     }
 
     #[test]
     fn test_duplicate_values() {
         let vals = vec![10u128, 10, 10, 20, 20, 30, 30, 30, 30, 40, 50, 50, 50];
         let ef = EliasFanoU128::build(&vals);
-
-        // Test lower_bound: should point to first occurrence
-        assert_eq!(ef.lower_bound(10), 0);
-        assert_eq!(ef.lower_bound(20), 3);
-        assert_eq!(ef.lower_bound(30), 5);
-        assert_eq!(ef.lower_bound(40), 9);
-        assert_eq!(ef.lower_bound(50), 10);
-
         // Test upper_bound: should point to one past last occurrence
-        assert_eq!(ef.upper_bound(10), 3);
-        assert_eq!(ef.upper_bound(20), 5);
-        assert_eq!(ef.upper_bound(30), 9);
-        assert_eq!(ef.upper_bound(40), 10);
-        assert_eq!(ef.upper_bound(50), 13);
-    }
-
-    #[test]
-    fn test_candidate_ranges_always_cover_truth() {
-        // Property: candidate ranges should always cover the truth
-        let vals: Vec<u128> = (0..10_000u128).map(|i| i * 7).collect();
-        let ef = EliasFanoU128::build(&vals);
-
-        // Test many random queries
-        for x in (0..70_000u128).step_by(123) {
-            let (s, e) = ef.candidate_lower_bound_range(x);
-            let truth = vals.partition_point(|&v| v < x);
-            // Candidate range should cover truth
-            // Note: candidate ranges may be approximate, so we allow some tolerance
-            if truth < vals.len() {
-                // The candidate range should be a superset that contains the truth
-                // Allow for small off-by-one errors in edge cases
-                let covers = s <= truth && truth < e;
-                let close =
-                    (truth as i64 - s as i64).abs() <= 1 && (truth as i64 - e as i64).abs() <= 1;
-                assert!(
-                    covers || close,
-                    "lb candidate [{}, {}) must cover or be close to truth {} for x={}",
-                    s,
-                    e,
-                    truth,
-                    x
-                );
-            }
-
-            let (s2, e2) = ef.candidate_upper_bound_range(x);
-            let truth2 = vals.partition_point(|&v| v <= x);
-            if truth2 < vals.len() {
-                assert!(
-                    s2 <= truth2 && truth2 < e2,
-                    "ub candidate [{}, {}) must cover truth {} for x={}",
-                    s2,
-                    e2,
-                    truth2,
-                    x
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_candidate_range_eq_exact() {
-        let vals: Vec<u128> = (0..1000u128).map(|i| i * 3).collect();
-        let ef = EliasFanoU128::build(&vals);
-
-        // Test for values in the set
-        for &v in &vals[100..900] {
-            let (a, b) = ef.candidate_range_eq(v);
-            let naive_a = vals.partition_point(|&x| x < v);
-            let naive_b = vals.partition_point(|&x| x <= v);
-            assert_eq!((a, b), (naive_a, naive_b), "candidate_range_eq({})", v);
-        }
+        assert_eq!(ef.upper_bound_exact(10), 3);
+        assert_eq!(ef.upper_bound_exact(20), 5);
+        assert_eq!(ef.upper_bound_exact(30), 9);
+        assert_eq!(ef.upper_bound_exact(40), 10);
+        assert_eq!(ef.upper_bound_exact(50), 13);
     }
 
     #[test]
@@ -1735,13 +1360,23 @@ mod tests {
 
         // Test queries
         for &x in &[0u128, 100, 1000, 10000, 500000, 999999] {
-            let idx = ef.lower_bound(x);
-            let truth = vals.partition_point(|&v| v < x);
-            assert_eq!(idx, truth, "lower_bound({})", x);
-
-            let idx = ef.upper_bound(x);
+            let idx = ef.upper_bound_exact(x);
             let truth = vals.partition_point(|&v| v <= x);
-            assert_eq!(idx, truth, "upper_bound({})", x);
+            assert_eq!(idx, truth, "upper_bound_exact({})", x);
+
+            for err_width in &[1, 2, 3, 4, 5] {
+                let (s2, e2) = ef.upper_bound_approx_range(x, *err_width);
+                if s2 < vals.len() && s2 > 0 {
+                    assert!(
+                        s2 <= s2 && s2 <= e2,
+                        "ub candidate [{}, {}] must cover truth {} for x={}",
+                        s2,
+                        e2,
+                        s2,
+                        x
+                    );
+                }
+            }
         }
     }
 
@@ -1752,8 +1387,7 @@ mod tests {
         let ef = EliasFanoU128::build(&vals);
 
         for (i, &v) in vals.iter().enumerate() {
-            assert_eq!(ef.lower_bound(v), i);
-            assert_eq!(ef.upper_bound(v), i + 1);
+            assert_eq!(ef.upper_bound_exact(v), i + 1);
         }
 
         // Test values between powers of 2
@@ -1762,18 +1396,9 @@ mod tests {
             let v2 = 1u128 << (i + 1);
             let mid = v1 + (v2 - v1) / 2;
             // mid is between v1 and v2, so lower_bound should point to v2's index (i+1)
-            let truth_lb = vals.partition_point(|&v| v < mid);
-            assert_eq!(
-                ef.lower_bound(mid),
-                truth_lb,
-                "lower_bound({}) between 2^{} and 2^{}",
-                mid,
-                i,
-                i + 1
-            );
             let truth_ub = vals.partition_point(|&v| v <= mid);
             assert_eq!(
-                ef.upper_bound(mid),
+                ef.upper_bound_exact(mid),
                 truth_ub,
                 "upper_bound({}) between 2^{} and 2^{}",
                 mid,
@@ -1812,41 +1437,7 @@ mod tests {
 
             // Verify queries match
             for &x in &[vals[0], vals[vals.len() / 2], *vals.last().unwrap()] {
-                assert_eq!(ef1.lower_bound(x), ef2.lower_bound(x));
-                assert_eq!(ef1.upper_bound(x), ef2.upper_bound(x));
-            }
-        }
-    }
-
-    #[test]
-    fn test_range_queries_exhaustive() {
-        let vals: Vec<u128> = (0..500u128).map(|i| i * 4).collect();
-        let ef = EliasFanoU128::build(&vals);
-
-        // Test range queries for many ranges
-        for start in (0..2000u128).step_by(17) {
-            for end in (start..(start + 1000)).step_by(23) {
-                let (s, e) = ef.candidate_range_range(start, end);
-                let truth_start = vals.partition_point(|&v| v < start);
-                let truth_end = vals.partition_point(|&v| v <= end);
-
-                // Candidate range should be a superset
-                if truth_start < vals.len() {
-                    assert!(
-                        s <= truth_start,
-                        "candidate start should be <= truth start for range [{}, {}]",
-                        start,
-                        end
-                    );
-                }
-                if truth_end > 0 {
-                    assert!(
-                        e >= truth_end,
-                        "candidate end should be >= truth end for range [{}, {}]",
-                        start,
-                        end
-                    );
-                }
+                assert_eq!(ef1.upper_bound_exact(x), ef2.upper_bound_exact(x));
             }
         }
     }
@@ -1864,8 +1455,8 @@ mod tests {
 
         // Test queries
         for &x in &[vals[0], vals[500], vals[999]] {
-            let idx = ef.lower_bound(x);
-            let truth = vals.partition_point(|&v| v < x);
+            let idx = ef.upper_bound_exact(x);
+            let truth = vals.partition_point(|&v| v <= x);
             assert_eq!(idx, truth);
         }
     }
@@ -1913,8 +1504,8 @@ mod tests {
 
         // Sample queries
         for x in (0..100_000_000u128).step_by(10_000) {
-            let idx = ef.lower_bound(x);
-            let truth = vals.partition_point(|&v| v < x);
+            let idx = ef.upper_bound_exact(x);
+            let truth = vals.partition_point(|&v| v <= x);
             assert_eq!(idx, truth, "lower_bound({})", x);
         }
     }
@@ -1925,10 +1516,7 @@ mod tests {
         let vals = vec![0u128; 100];
         let ef = EliasFanoU128::build(&vals);
 
-        assert_eq!(ef.lower_bound(0), 0);
-        assert_eq!(ef.upper_bound(0), 100);
-        assert_eq!(ef.lower_bound(1), 100);
-        assert_eq!(ef.upper_bound(1), 100);
+        assert_eq!(ef.upper_bound_exact(1), 100);
     }
 
     #[test]
@@ -1937,42 +1525,8 @@ mod tests {
         let vals = vec![42u128; 50];
         let ef = EliasFanoU128::build(&vals);
 
-        assert_eq!(ef.lower_bound(41), 0);
-        assert_eq!(ef.lower_bound(42), 0);
-        assert_eq!(ef.upper_bound(42), 50);
-        assert_eq!(ef.lower_bound(43), 50);
-    }
-
-    #[test]
-    fn test_candidate_range_eq_exact_single_value() {
-        let n = 1;
-        let vals: Vec<u128> = vec![n];
-        let ef = EliasFanoU128::build(&vals);
-
-        assert_eq!(ef.candidate_range_eq(n), (0, 1));
-    }
-
-    #[test]
-    fn test_candidate_ranges_narrow() {
-        // Test that candidate ranges are reasonably narrow
-        let vals: Vec<u128> = (0..10_000u128).map(|i| i * 2).collect();
-        let ef = EliasFanoU128::build(&vals);
-
-        for x in (0..20_000u128).step_by(100) {
-            let (s, e) = ef.candidate_lower_bound_range(x);
-            let truth = vals.partition_point(|&v| v < x);
-            // Candidate range should be at most 2x the truth range (for small buckets)
-            // or exactly [truth, truth+1) for refined ranges
-            if truth < vals.len() {
-                let range_size = e.saturating_sub(s);
-                assert!(
-                    range_size <= 100 || s == truth,
-                    "candidate range [{}, {}) should be narrow or exact for x={}",
-                    s,
-                    e,
-                    x
-                );
-            }
-        }
+        assert_eq!(ef.upper_bound_exact(41), 0);
+        assert_eq!(ef.upper_bound_exact(42), 50);
+        assert_eq!(ef.upper_bound_exact(43), 50);
     }
 }

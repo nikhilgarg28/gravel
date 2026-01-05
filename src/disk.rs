@@ -661,60 +661,42 @@ impl ROTable for DiskTable {
         let signature = combine(key_hash, ordinal);
         let (fp1, fp2) = utils::fingerprint(key_hash, ordinal);
         let fp = (fp1 << 8) | (fp2 & 0xff);
-        println!(
-            "get key: {:?}, ordinal: {}, partition: {}, key_hash: {}, signature: {}, fp: {}",
-            key, ordinal, partition, key_hash, signature, fp
-        );
 
         // Get partition's EF and groups
         let ef = &self.l0_efs[partition as usize];
         let groups = &self.l1_groups[partition as usize];
 
         // Find candidate groups using EF
-        let upper = ef.upper_bound(signature);
-        let idx = upper.saturating_sub(1);
-        println!("upper bound: {:?}, idx: {}", upper, idx);
-        if idx >= groups.len() {
-            return Ok(None);
-        }
-        // let (start_idx, end_idx) = candidate_range;
-        // println!(
-        //     "candidate range: {:?}, start_idx: {}, end_idx: {}",
-        //     candidate_range, start_idx, end_idx
-        // );
-        // go back one index in case sig of previous group midway matches
-        // let start_idx = start_idx.saturating_sub(1);
-        // Check each candidate group
-        // println!(
-        //     "gonig to check groups [{}, {}), out of {:?}",
-        //     // start_idx, end_idx, groups
-        // );
-        // for group_idx in idx..groups.len() {
-        // for group_idx in idx..groups.len() {
-        let group = &groups[idx];
-        println!("checking group: {:?}", group);
-        // Check fingerprint for early termination
-        let mut fingerprint_match = false;
-        for i in 0..group.num_entries as usize {
-            if group.fps[i] == fp {
-                fingerprint_match = true;
-                break;
+        let (start, end) = ef.upper_bound_approx_range(signature, 4);
+        assert!(
+            start <= end && end <= groups.len(),
+            "start: {}, end: {}, groups.len: {}",
+            start,
+            end,
+            groups.len()
+        );
+        let start = start.saturating_sub(1);
+        for group in &groups[start..end] {
+            // Check fingerprint for early termination
+            let mut fingerprint_match = false;
+            for i in 0..group.num_entries as usize {
+                if group.fps[i] == fp {
+                    fingerprint_match = true;
+                    break;
+                }
             }
-        }
 
-        if !fingerprint_match {
-            return Ok(None);
-        }
-        println!("fingerprint match, reading group data");
-        // Read and parse group data
-        let mut file = self.data_file.try_clone().await?;
-        let decompressed = read_group_data(&mut file, group.l2_offset).await?;
-        let entries = parse_row_order_entries(&decompressed)?;
-
-        // Search for exact match
-        for (k, o, v) in entries {
-            if k == *key && o == ordinal {
-                return Ok(Some(v));
+            if fingerprint_match {
+                // read group data
+                let mut file = self.data_file.try_clone().await?;
+                let decompressed = read_group_data(&mut file, group.l2_offset).await?;
+                let entries = parse_row_order_entries(&decompressed)?;
+                // search for exact match
+                for (k, o, v) in entries {
+                    if k == *key && o == ordinal {
+                        return Ok(Some(v));
+                    }
+                }
             }
         }
 
@@ -741,8 +723,8 @@ impl ROTable for DiskTable {
         let groups = &self.l1_groups[partition as usize];
 
         // Find candidate groups using EF
-        let start = ef.upper_bound(sig_min).saturating_sub(1);
-        let end = ef.upper_bound(sig_max).min(groups.len());
+        let start = ef.upper_bound_exact(sig_min).saturating_sub(1);
+        let end = ef.upper_bound_exact(sig_max).min(groups.len());
 
         let mut results = Vec::new();
 
@@ -1539,5 +1521,936 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_large_table_many_entries() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 16;
+
+        // Create a large table with 1000 entries
+        let mut entries = Vec::new();
+        for i in 0..1000 {
+            entries.push((
+                (Bytes::from(format!("key{}", i)), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Test random lookups
+        for i in (0..1000).step_by(17) {
+            let result = disk_table
+                .get(&Bytes::from(format!("key{}", i)), i as u64)
+                .await
+                .unwrap();
+            assert!(result.is_some());
+            if let Some(Value::Data { bytes, .. }) = result {
+                assert_eq!(bytes, Bytes::from(format!("value{}", i)));
+            } else {
+                panic!("Expected Data value");
+            }
+        }
+
+        // Test large scan
+        let results = disk_table
+            .scan(&Bytes::from("key500"), 500, 600, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_exactly_28_entries_per_group() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        // Create exactly 28 entries (one full group)
+        let mut entries = Vec::new();
+        for i in 0..28 {
+            entries.push((
+                (Bytes::from("key1"), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Verify all entries
+        for i in 0..28 {
+            let result = disk_table
+                .get(&Bytes::from("key1"), i as u64)
+                .await
+                .unwrap();
+            assert!(result.is_some());
+        }
+
+        // Scan all
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 27, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 28);
+    }
+
+    #[tokio::test]
+    async fn test_29_entries_spans_two_groups() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        // Create 29 entries (spans two groups: 28 + 1)
+        let mut entries = Vec::new();
+        for i in 0..29 {
+            entries.push((
+                (Bytes::from("key1"), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Verify all entries
+        for i in 0..29 {
+            let result = disk_table
+                .get(&Bytes::from("key1"), i as u64)
+                .await
+                .unwrap();
+            assert!(result.is_some());
+        }
+
+        // Scan all
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 28, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 29);
+    }
+
+    #[tokio::test]
+    async fn test_56_entries_exactly_two_groups() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        // Create exactly 56 entries (two full groups)
+        let mut entries = Vec::new();
+        for i in 0..56 {
+            entries.push((
+                (Bytes::from("key1"), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Scan all
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 55, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 56);
+
+        // Test boundary between groups
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 27, 28, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_very_large_ordinals() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![
+                (
+                    (Bytes::from("key1"), u64::MAX),
+                    Value::Data {
+                        bytes: Bytes::from("value_max"),
+                        expiry: None,
+                    },
+                ),
+                (
+                    (Bytes::from("key1"), u64::MAX - 1),
+                    Value::Data {
+                        bytes: Bytes::from("value_max_minus_one"),
+                        expiry: None,
+                    },
+                ),
+                (
+                    (Bytes::from("key1"), 1u64 << 63),
+                    Value::Data {
+                        bytes: Bytes::from("value_large"),
+                        expiry: None,
+                    },
+                ),
+            ],
+        );
+
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        let result = disk_table
+            .get(&Bytes::from("key1"), u64::MAX)
+            .await
+            .unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table
+            .get(&Bytes::from("key1"), u64::MAX - 1)
+            .await
+            .unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table
+            .get(&Bytes::from("key1"), 1u64 << 63)
+            .await
+            .unwrap();
+        assert!(result.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_very_large_keys_and_values() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let large_key = Bytes::from(vec![b'x'; 10000]);
+        let large_value = Bytes::from(vec![b'y'; 50000]);
+
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![(
+                (large_key.clone(), 1),
+                Value::Data {
+                    bytes: large_value.clone(),
+                    expiry: None,
+                },
+            )],
+        );
+
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        let result = disk_table.get(&large_key, 1).await.unwrap();
+        assert!(result.is_some());
+        if let Some(Value::Data { bytes, .. }) = result {
+            assert_eq!(bytes, large_value);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_all_partitions_populated() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 8;
+
+        // Create entries that will hash to different partitions
+        let mut entries = Vec::new();
+        for i in 0..100 {
+            // Use different keys to ensure different partitions
+            let key = Bytes::from(format!("key{}", i));
+            entries.push((
+                (key.clone(), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Verify we can read from all partitions
+        for i in 0..100 {
+            let key = Bytes::from(format!("key{}", i));
+            let result = disk_table.get(&key, i as u64).await.unwrap();
+            assert!(result.is_some(), "Failed to get entry {} from partition", i);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_with_various_limits() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let mut entries = Vec::new();
+        for i in 0..100 {
+            entries.push((
+                (Bytes::from("key1"), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Test limit = 1
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 99, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+
+        // Test limit = 10
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 99, Some(10))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 10);
+
+        // Test limit = 50
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 99, Some(50))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 50);
+
+        // Test limit larger than available
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 99, Some(200))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 100);
+
+        // Test limit = 0 (should return empty)
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 99, Some(0))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_expiry_edge_cases() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+
+        // Entry that just expired (1 second ago)
+        let expired_secs = now - 1;
+        // Entry that expires in 1 second
+        let expires_soon = now + 1;
+        // Entry that expires far in the future
+        let expires_far = now + 1000;
+
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![
+                (
+                    (Bytes::from("expired"), 1),
+                    Value::Data {
+                        bytes: Bytes::from("value1"),
+                        expiry: NonZeroU32::new(expired_secs),
+                    },
+                ),
+                (
+                    (Bytes::from("expires_soon"), 1),
+                    Value::Data {
+                        bytes: Bytes::from("value2"),
+                        expiry: NonZeroU32::new(expires_soon),
+                    },
+                ),
+                (
+                    (Bytes::from("expires_far"), 1),
+                    Value::Data {
+                        bytes: Bytes::from("value3"),
+                        expiry: NonZeroU32::new(expires_far),
+                    },
+                ),
+            ],
+        );
+
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Expired entry should still be readable (expiry check is in DB layer)
+        let result = disk_table.get(&Bytes::from("expired"), 1).await.unwrap();
+        assert!(result.is_some());
+        if let Some(Value::Data { expiry, .. }) = result {
+            assert_eq!(expiry, NonZeroU32::new(expired_secs));
+        }
+
+        // Non-expired entries should be readable
+        let result = disk_table
+            .get(&Bytes::from("expires_soon"), 1)
+            .await
+            .unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table
+            .get(&Bytes::from("expires_far"), 1)
+            .await
+            .unwrap();
+        assert!(result.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_mixed_tombstones_and_data() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![
+                (
+                    (Bytes::from("key1"), 1),
+                    Value::Data {
+                        bytes: Bytes::from("value1"),
+                        expiry: None,
+                    },
+                ),
+                ((Bytes::from("key1"), 2), Value::Tombstone),
+                (
+                    (Bytes::from("key1"), 3),
+                    Value::Data {
+                        bytes: Bytes::from("value3"),
+                        expiry: None,
+                    },
+                ),
+                ((Bytes::from("key1"), 4), Value::Tombstone),
+                ((Bytes::from("key1"), 5), Value::Tombstone),
+            ],
+        );
+
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Verify tombstones are stored
+        let result = disk_table.get(&Bytes::from("key1"), 2).await.unwrap();
+        assert!(matches!(result, Some(Value::Tombstone)));
+
+        // Scan should return all entries including tombstones
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 1, 5, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 5);
+        assert!(matches!(results[1].1, Value::Tombstone));
+        assert!(matches!(results[3].1, Value::Tombstone));
+        assert!(matches!(results[4].1, Value::Tombstone));
+    }
+
+    #[tokio::test]
+    async fn test_sparse_ordinals() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        // Create entries with large gaps between ordinals
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![
+                (
+                    (Bytes::from("key1"), 0),
+                    Value::Data {
+                        bytes: Bytes::from("value0"),
+                        expiry: None,
+                    },
+                ),
+                (
+                    (Bytes::from("key1"), 1000),
+                    Value::Data {
+                        bytes: Bytes::from("value1000"),
+                        expiry: None,
+                    },
+                ),
+                (
+                    (Bytes::from("key1"), 1000000),
+                    Value::Data {
+                        bytes: Bytes::from("value1000000"),
+                        expiry: None,
+                    },
+                ),
+                (
+                    (Bytes::from("key1"), 1000000000),
+                    Value::Data {
+                        bytes: Bytes::from("value1000000000"),
+                        expiry: None,
+                    },
+                ),
+            ],
+        );
+
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Verify all entries
+        let result = disk_table.get(&Bytes::from("key1"), 0).await.unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table.get(&Bytes::from("key1"), 1000).await.unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table.get(&Bytes::from("key1"), 1000000).await.unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table
+            .get(&Bytes::from("key1"), 1000000000)
+            .await
+            .unwrap();
+        assert!(result.is_some());
+
+        // Scan across sparse range
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 1000000000, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_dense_ordinals() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        // Create entries with consecutive ordinals
+        let mut entries = Vec::new();
+        for i in 0..200 {
+            entries.push((
+                (Bytes::from("key1"), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Scan all
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 199, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 200);
+
+        // Scan middle range
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 50, 150, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 101);
+    }
+
+    #[tokio::test]
+    async fn test_overlapping_scan_ranges() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let mut entries = Vec::new();
+        for i in 0..50 {
+            entries.push((
+                (Bytes::from("key1"), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Overlapping ranges
+        let results1 = disk_table
+            .scan(&Bytes::from("key1"), 10, 30, None)
+            .await
+            .unwrap();
+        let results2 = disk_table
+            .scan(&Bytes::from("key1"), 20, 40, None)
+            .await
+            .unwrap();
+
+        assert_eq!(results1.len(), 21);
+        assert_eq!(results2.len(), 21);
+
+        // Verify overlap region
+        let overlap = disk_table
+            .scan(&Bytes::from("key1"), 20, 30, None)
+            .await
+            .unwrap();
+        assert_eq!(overlap.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn test_single_entry_in_partition() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 16;
+
+        // Create a single entry that will hash to a specific partition
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![(
+                (Bytes::from("key1"), 1),
+                Value::Data {
+                    bytes: Bytes::from("value1"),
+                    expiry: None,
+                },
+            )],
+        );
+
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        let result = disk_table.get(&Bytes::from("key1"), 1).await.unwrap();
+        assert!(result.is_some());
+
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 1, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_max_groups_per_partition() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        // Create enough entries to fill many groups in one partition
+        // We'll use the same key to ensure they all go to the same partition
+        let mut entries = Vec::new();
+        for i in 0..(28 * 10) {
+            // 10 full groups
+            entries.push((
+                (Bytes::from("key1"), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Verify entries from different groups
+        let result = disk_table.get(&Bytes::from("key1"), 0).await.unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table.get(&Bytes::from("key1"), 27).await.unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table.get(&Bytes::from("key1"), 28).await.unwrap();
+        assert!(result.is_some());
+
+        let result = disk_table.get(&Bytes::from("key1"), 279).await.unwrap();
+        assert!(result.is_some());
+
+        // Scan across group boundaries
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 25, 35, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn test_zero_length_key() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![(
+                (Bytes::new(), 1),
+                Value::Data {
+                    bytes: Bytes::from("value1"),
+                    expiry: None,
+                },
+            )],
+        );
+
+        let result = DiskTable::build(temp_dir.path().to_path_buf(), id, memtable).await;
+        // Should handle zero-length keys
+        assert!(result.is_ok());
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        let result = disk_table.get(&Bytes::new(), 1).await.unwrap();
+        assert!(result.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_zero_length_value() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![(
+                (Bytes::from("key1"), 1),
+                Value::Data {
+                    bytes: Bytes::new(),
+                    expiry: None,
+                },
+            )],
+        );
+
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        let result = disk_table.get(&Bytes::from("key1"), 1).await.unwrap();
+        assert!(result.is_some());
+        if let Some(Value::Data { bytes, .. }) = result {
+            assert_eq!(bytes.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ordinal_zero() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let memtable = create_test_memtable(
+            id,
+            num_partitions,
+            vec![
+                (
+                    (Bytes::from("key1"), 0),
+                    Value::Data {
+                        bytes: Bytes::from("value0"),
+                        expiry: None,
+                    },
+                ),
+                (
+                    (Bytes::from("key1"), 1),
+                    Value::Data {
+                        bytes: Bytes::from("value1"),
+                        expiry: None,
+                    },
+                ),
+            ],
+        );
+
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        let result = disk_table.get(&Bytes::from("key1"), 0).await.unwrap();
+        assert!(result.is_some());
+
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 0, 1, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_scan_reverse_order() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 4;
+
+        let mut entries = Vec::new();
+        for i in 0..20 {
+            entries.push((
+                (Bytes::from("key1"), i as u64),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Scan should return results in ordinal order even if we scan backwards
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 19, 0, None)
+            .await
+            .unwrap();
+        // Should return empty because o_min > o_max
+        assert_eq!(results.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_many_different_keys() {
+        let temp_dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let num_partitions = 8;
+
+        // Create 100 different keys, each with one entry
+        let mut entries = Vec::new();
+        for i in 0..100 {
+            entries.push((
+                (Bytes::from(format!("key{}", i)), 1),
+                Value::Data {
+                    bytes: Bytes::from(format!("value{}", i)),
+                    expiry: None,
+                },
+            ));
+        }
+
+        let memtable = create_test_memtable(id, num_partitions, entries);
+        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+            .await
+            .unwrap();
+
+        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+            .await
+            .unwrap();
+
+        // Verify random keys
+        for i in (0..100).step_by(7) {
+            let key = Bytes::from(format!("key{}", i));
+            let result = disk_table.get(&key, 1).await.unwrap();
+            assert!(result.is_some());
+        }
     }
 }

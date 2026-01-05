@@ -15,6 +15,12 @@ pub struct TableId(u64);
 
 static TABLE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+impl std::fmt::Display for TableId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 impl TableId {
     pub fn new() -> Self {
         Self(TABLE_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
@@ -56,8 +62,6 @@ pub trait Table: Send + Sync {
 
     /// Apply a batch of write operations atomically
     async fn update(&self, batch: WriteBatch) -> GravelResult<()>;
-
-    async fn seal(&self) -> GravelResult<Arc<dyn ROTable>>;
 }
 
 #[derive(Debug, Clone)]
@@ -116,14 +120,20 @@ impl Value {
 
 /// Write batch for atomic multi-operation updates
 pub struct WriteBatch {
-    pub(crate) operations: Vec<(Bytes, u64, Value)>, // (key, ordinal, value)
+    entries: Vec<(Bytes, u64, Value)>, // (key, ordinal, value)
 }
 
 impl WriteBatch {
+    pub fn entries(&self) -> &[(Bytes, u64, Value)] {
+        &self.entries
+    }
     pub fn new() -> Self {
         Self {
-            operations: Vec::new(),
+            entries: Vec::new(),
         }
+    }
+    pub fn append(&mut self, key: Bytes, ordinal: u64, value: Value) {
+        self.entries.push((key, ordinal, value));
     }
 
     /// Add a set operation with optional TTL (in seconds from now)
@@ -136,7 +146,7 @@ impl WriteBatch {
                 + ttl;
             std::num::NonZeroU32::new(expiry_secs)
         });
-        self.operations.push((
+        self.entries.push((
             key,
             ordinal,
             Value::Data {
@@ -148,17 +158,17 @@ impl WriteBatch {
 
     /// Add a delete operation (tombstone)
     pub fn delete(&mut self, key: Bytes, ordinal: u64) {
-        self.operations.push((key, ordinal, Value::Tombstone));
+        self.entries.push((key, ordinal, Value::Tombstone));
     }
 
     /// Get the number of operations in the batch
     pub fn len(&self) -> usize {
-        self.operations.len()
+        self.entries.len()
     }
 
     /// Check if batch is empty
     pub fn is_empty(&self) -> bool {
-        self.operations.is_empty()
+        self.entries.is_empty()
     }
 }
 

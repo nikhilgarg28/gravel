@@ -31,6 +31,7 @@ impl<'a> Manifest<'a> {
   pub const VT_ACTIVE_MEMTABLE_ID: flatbuffers::VOffsetT = 10;
   pub const VT_SEALED_MEMTABLE_IDS: flatbuffers::VOffsetT = 12;
   pub const VT_CUMULATIVE_CRC32: flatbuffers::VOffsetT = 14;
+  pub const VT_NEXT_TABLE_ID: flatbuffers::VOffsetT = 16;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -42,6 +43,7 @@ impl<'a> Manifest<'a> {
     args: &'args ManifestArgs<'args>
   ) -> flatbuffers::WIPOffset<Manifest<'bldr>> {
     let mut builder = ManifestBuilder::new(_fbb);
+    builder.add_next_table_id(args.next_table_id);
     builder.add_active_memtable_id(args.active_memtable_id);
     builder.add_cumulative_crc32(args.cumulative_crc32);
     if let Some(x) = args.sealed_memtable_ids { builder.add_sealed_memtable_ids(x); }
@@ -64,6 +66,7 @@ impl<'a> Manifest<'a> {
       x.into_iter().collect()
     });
     let cumulative_crc32 = self.cumulative_crc32();
+    let next_table_id = self.next_table_id();
     ManifestT {
       version,
       options,
@@ -71,6 +74,7 @@ impl<'a> Manifest<'a> {
       active_memtable_id,
       sealed_memtable_ids,
       cumulative_crc32,
+      next_table_id,
     }
   }
 
@@ -116,6 +120,13 @@ impl<'a> Manifest<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<u32>(Manifest::VT_CUMULATIVE_CRC32, Some(0)).unwrap()}
   }
+  #[inline]
+  pub fn next_table_id(&self) -> u64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u64>(Manifest::VT_NEXT_TABLE_ID, Some(0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for Manifest<'_> {
@@ -131,6 +142,7 @@ impl flatbuffers::Verifiable for Manifest<'_> {
      .visit_field::<u64>("active_memtable_id", Self::VT_ACTIVE_MEMTABLE_ID, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, u64>>>("sealed_memtable_ids", Self::VT_SEALED_MEMTABLE_IDS, false)?
      .visit_field::<u32>("cumulative_crc32", Self::VT_CUMULATIVE_CRC32, false)?
+     .visit_field::<u64>("next_table_id", Self::VT_NEXT_TABLE_ID, false)?
      .finish();
     Ok(())
   }
@@ -142,6 +154,7 @@ pub struct ManifestArgs<'a> {
     pub active_memtable_id: u64,
     pub sealed_memtable_ids: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u64>>>,
     pub cumulative_crc32: u32,
+    pub next_table_id: u64,
 }
 impl<'a> Default for ManifestArgs<'a> {
   #[inline]
@@ -153,6 +166,7 @@ impl<'a> Default for ManifestArgs<'a> {
       active_memtable_id: 0,
       sealed_memtable_ids: None,
       cumulative_crc32: 0,
+      next_table_id: 0,
     }
   }
 }
@@ -187,6 +201,10 @@ impl<'a: 'b, 'b> ManifestBuilder<'a, 'b> {
     self.fbb_.push_slot::<u32>(Manifest::VT_CUMULATIVE_CRC32, cumulative_crc32, 0);
   }
   #[inline]
+  pub fn add_next_table_id(&mut self, next_table_id: u64) {
+    self.fbb_.push_slot::<u64>(Manifest::VT_NEXT_TABLE_ID, next_table_id, 0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a>) -> ManifestBuilder<'a, 'b> {
     let start = _fbb.start_table();
     ManifestBuilder {
@@ -210,6 +228,7 @@ impl core::fmt::Debug for Manifest<'_> {
       ds.field("active_memtable_id", &self.active_memtable_id());
       ds.field("sealed_memtable_ids", &self.sealed_memtable_ids());
       ds.field("cumulative_crc32", &self.cumulative_crc32());
+      ds.field("next_table_id", &self.next_table_id());
       ds.finish()
   }
 }
@@ -222,6 +241,7 @@ pub struct ManifestT {
   pub active_memtable_id: u64,
   pub sealed_memtable_ids: Option<Vec<u64>>,
   pub cumulative_crc32: u32,
+  pub next_table_id: u64,
 }
 impl Default for ManifestT {
   fn default() -> Self {
@@ -232,6 +252,7 @@ impl Default for ManifestT {
       active_memtable_id: 0,
       sealed_memtable_ids: None,
       cumulative_crc32: 0,
+      next_table_id: 0,
     }
   }
 }
@@ -252,6 +273,7 @@ impl ManifestT {
       _fbb.create_vector(x)
     });
     let cumulative_crc32 = self.cumulative_crc32;
+    let next_table_id = self.next_table_id;
     Manifest::create(_fbb, &ManifestArgs{
       version,
       options,
@@ -259,6 +281,7 @@ impl ManifestT {
       active_memtable_id,
       sealed_memtable_ids,
       cumulative_crc32,
+      next_table_id,
     })
   }
 }

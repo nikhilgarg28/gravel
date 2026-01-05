@@ -18,6 +18,7 @@ table Manifest {
     active_memtable_id: uint64; // 0 = None
     sealed_memtable_ids: [uint64];
     cumulative_crc32: uint32;
+    next_table_id: uint64;
 }
 
 root_type Manifest;

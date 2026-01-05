@@ -2,71 +2,138 @@ use crate::error::{GravelError, GravelResult};
 use crate::options::DBOptions;
 use crate::table::TableId;
 use bytes::Bytes;
+use crc32fast::Hasher;
 use flatbuffers::{self, FlatBufferBuilder};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::fs;
 use tokio::io::AsyncReadExt;
+use tokio::sync::RwLock;
 
-pub struct Manifest {
+/// Internal manifest data structure
+pub struct ManifestData {
     pub version: u32,
     pub options: DBOptions,
     pub table_ids: Vec<TableId>,
     pub active_memtable_id: Option<TableId>,
     pub sealed_memtable_ids: Vec<TableId>,
     pub cumulative_crc32: u32,
+    pub next_table_id: u64, // Ground truth for generating new table IDs
+}
+
+/// Manifest with embedded lock for thread-safe access
+#[derive(Clone)]
+pub struct Manifest {
+    inner: Arc<RwLock<ManifestData>>,
+    path: PathBuf,
 }
 
 impl Manifest {
-    pub fn new(options: DBOptions) -> Self {
-        Self {
+    /// Create a new manifest from options
+    pub fn new(options: DBOptions, path: PathBuf) -> Self {
+        let data = ManifestData {
             version: 1,
             options,
             table_ids: Vec::new(),
             active_memtable_id: None,
             sealed_memtable_ids: Vec::new(),
             cumulative_crc32: 0,
+            next_table_id: 1, // Start from 1, 0 is reserved/invalid
+        };
+        Self {
+            inner: Arc::new(RwLock::new(data)),
+            path,
         }
     }
 
-    pub fn update_table_ids(&mut self, table_ids: Vec<TableId>) {
-        self.table_ids = table_ids;
-    }
-
-    pub fn add_table_id(&mut self, table_id: TableId) {
-        self.table_ids.push(table_id);
-    }
-
-    pub fn update_active_memtable_id(&mut self, id: Option<TableId>) {
-        self.active_memtable_id = id;
-    }
-
-    pub fn add_sealed_memtable_id(&mut self, id: TableId) {
-        self.sealed_memtable_ids.push(id);
-    }
-
-    pub fn remove_sealed_memtable_id(&mut self, id: TableId) {
-        self.sealed_memtable_ids.retain(|&x| x != id);
-    }
-
-    pub fn update_crc32(&mut self, crc32: u32) {
-        self.cumulative_crc32 = crc32;
-    }
-
-    pub async fn write(path: &Path, manifest: &Manifest) -> GravelResult<()> {
-        let bytes: Bytes = manifest.into();
-        fs::write(path, bytes.as_ref()).await?;
-        // Fsync to ensure manifest is persisted
-        let file = fs::File::open(path).await?;
-        file.sync_all().await?;
-        Ok(())
-    }
-
+    /// Read manifest from disk
     pub async fn read(path: &Path) -> GravelResult<Self> {
         let mut file = fs::File::open(path).await?;
         let mut buffer = Vec::new();
         file.read_to_end(&mut buffer).await?;
         let bytes = Bytes::from(buffer);
-        Self::try_from(bytes)
+        let data: ManifestData = bytes.try_into()?;
+        Ok(Self {
+            inner: Arc::new(RwLock::new(data)),
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Open manifest from path, creating a new one if it doesn't exist
+    pub async fn open(path: PathBuf, options: DBOptions) -> GravelResult<Self> {
+        if path.exists() {
+            Self::read(&path).await
+        } else {
+            let manifest = Self::new(options, path.clone());
+            manifest.write().await?;
+            Ok(manifest)
+        }
+    }
+
+    /// Write manifest to disk
+    pub async fn write(&self) -> GravelResult<()> {
+        let data = self.inner.read().await;
+        let bytes: Bytes = (&*data).into();
+        fs::write(&self.path, bytes.as_ref()).await?;
+        // Fsync to ensure manifest is persisted
+        let file = fs::File::open(&self.path).await?;
+        file.sync_all().await?;
+        Ok(())
+    }
+
+    /// Get table IDs (read-only access)
+    pub async fn table_ids(&self) -> Vec<TableId> {
+        let data = self.inner.read().await;
+        data.table_ids.clone()
+    }
+
+    /// Get cumulative CRC32 (read-only access)
+    pub async fn cumulative_crc32(&self) -> u32 {
+        let data = self.inner.read().await;
+        data.cumulative_crc32
+    }
+
+    /// Get sealed memtable IDs (read-only access)
+    pub async fn sealed_memtable_ids(&self) -> Vec<TableId> {
+        let data = self.inner.read().await;
+        data.sealed_memtable_ids.clone()
+    }
+
+    /// Get active memtable ID (read-only access)
+    pub async fn active_memtable_id(&self) -> Option<TableId> {
+        let data = self.inner.read().await;
+        data.active_memtable_id
+    }
+
+    /// Commit a table build: update CRC32, add table ID, remove sealed memtable ID, and persist
+    pub async fn commit_table_build(&self, id: TableId, wal_crc32: u32) -> GravelResult<()> {
+        let mut data = self.inner.write().await;
+        data.cumulative_crc32 = wal_crc32;
+        data.table_ids.push(id);
+        data.sealed_memtable_ids.retain(|&x| x != id);
+
+        // Persist manifest
+        self.write().await?;
+
+        Ok(())
+    }
+
+    /// Add sealed memtable ID and update active memtable ID
+    pub async fn seal_active(&self, old_id: TableId, new_id: TableId) {
+        let mut data = self.inner.write().await;
+        data.sealed_memtable_ids.push(old_id);
+        data.active_memtable_id = Some(new_id);
+        // TODO: this should persist the manifest
+        // Note: We don't persist here - that happens when the table is built
+    }
+
+    /// Increment next_table_id and return a new TableId.
+    /// This is the ground truth for generating new table IDs.
+    pub async fn incr_table_id(&self) -> TableId {
+        let mut data = self.inner.write().await;
+        let new_id = data.next_table_id;
+        data.next_table_id += 1;
+        TableId::from_u64(new_id)
     }
 }
 
@@ -89,7 +156,7 @@ pub mod fbs {
         }
     }
 
-    impl<'a> TryFrom<&'a FlatManifest<'a>> for Manifest {
+    impl<'a> TryFrom<&'a FlatManifest<'a>> for ManifestData {
         type Error = GravelError;
 
         fn try_from(flat: &'a FlatManifest<'a>) -> Result<Self, Self::Error> {
@@ -125,28 +192,43 @@ pub mod fbs {
                 .map(|id| TableId::from_u64(id))
                 .collect();
             let cumulative_crc32 = flat.cumulative_crc32();
+            // For backward compatibility, if next_table_id is 0 (default/unset), derive it from existing IDs
+            let next_table_id_raw = flat.next_table_id();
+            let next_table_id = if next_table_id_raw == 0 {
+                let max_table_id = table_ids
+                    .iter()
+                    .map(|id| id.as_u64())
+                    .chain(active_memtable_id.map(|id| id.as_u64()))
+                    .chain(sealed_memtable_ids.iter().map(|id| id.as_u64()))
+                    .max()
+                    .unwrap_or(0);
+                max_table_id + 1
+            } else {
+                next_table_id_raw
+            };
 
-            Ok(Manifest {
+            Ok(ManifestData {
                 version,
                 options,
                 table_ids,
                 active_memtable_id,
                 sealed_memtable_ids,
                 cumulative_crc32,
+                next_table_id,
             })
         }
     }
 
-    impl From<&Manifest> for Bytes {
-        fn from(manifest: &Manifest) -> Self {
+    impl From<&ManifestData> for Bytes {
+        fn from(data: &ManifestData) -> Self {
             let mut builder = FlatBufferBuilder::with_capacity(4096);
-            let manifest_offset = Manifest::build(manifest, &mut builder);
+            let manifest_offset = ManifestData::build(data, &mut builder);
             builder.finish(manifest_offset, None);
             Bytes::copy_from_slice(builder.finished_data())
         }
     }
 
-    impl Manifest {
+    impl ManifestData {
         pub fn build<'a>(
             &self,
             builder: &mut FlatBufferBuilder<'a>,
@@ -185,6 +267,7 @@ pub mod fbs {
                 active_memtable_id: self.active_memtable_id.map(|id| id.as_u64()).unwrap_or(0),
                 sealed_memtable_ids: Some(sealed_ids_offset),
                 cumulative_crc32: self.cumulative_crc32,
+                next_table_id: self.next_table_id,
             };
 
             FlatManifest::create(builder, &manifest_args)
@@ -221,7 +304,7 @@ pub mod fbs {
         }
     }
 
-    impl TryFrom<Bytes> for Manifest {
+    impl TryFrom<Bytes> for ManifestData {
         type Error = GravelError;
 
         fn try_from(value: Bytes) -> Result<Self, Self::Error> {
@@ -236,12 +319,12 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn verify_manifest_round_trip(original: &Manifest) {
+    fn verify_manifest_round_trip(original: &ManifestData) {
         // Serialize
         let bytes: Bytes = original.into();
 
         // Deserialize
-        let deserialized = Manifest::try_from(bytes).unwrap();
+        let deserialized = ManifestData::try_from(bytes).unwrap();
 
         // Verify all fields match
         assert_eq!(deserialized.version, original.version);
@@ -269,57 +352,59 @@ mod tests {
             original.sealed_memtable_ids
         );
         assert_eq!(deserialized.cumulative_crc32, original.cumulative_crc32);
+        assert_eq!(deserialized.next_table_id, original.next_table_id);
     }
 
     #[test]
     fn test_manifest_empty() {
         let options = DBOptions::new(PathBuf::from("/test/db"), 10, 1024 * 1024, 64);
-        let manifest = Manifest::new(options);
-        verify_manifest_round_trip(&manifest);
+        let data = ManifestData {
+            version: 1,
+            options,
+            table_ids: Vec::new(),
+            active_memtable_id: None,
+            sealed_memtable_ids: Vec::new(),
+            cumulative_crc32: 0,
+            next_table_id: 1,
+        };
+        verify_manifest_round_trip(&data);
     }
 
     #[test]
     fn test_manifest_basic() {
         let options = DBOptions::new(PathBuf::from("/test/db"), 10, 1024 * 1024, 64);
-        let mut manifest = Manifest::new(options);
-
-        manifest.add_table_id(TableId::from_u64(1));
-        manifest.add_table_id(TableId::from_u64(2));
-        manifest.update_active_memtable_id(Some(TableId::from_u64(10)));
-        manifest.add_sealed_memtable_id(TableId::from_u64(4));
-        manifest.update_crc32(12345);
-
-        verify_manifest_round_trip(&manifest);
+        let data = ManifestData {
+            version: 1,
+            options,
+            table_ids: vec![TableId::from_u64(1), TableId::from_u64(2)],
+            active_memtable_id: Some(TableId::from_u64(3)),
+            sealed_memtable_ids: vec![TableId::from_u64(4)],
+            cumulative_crc32: 12345,
+            next_table_id: 5,
+        };
+        verify_manifest_round_trip(&data);
     }
 
     #[test]
     fn test_manifest_complex() {
-        let mut options = DBOptions::new(
-            PathBuf::from("/complex/path/with/slashes"),
-            100,
-            1024 * 1024 * 1024,
-            256,
-        );
-        options.wal_fsync_interval_ms = None;
-
-        let mut manifest = Manifest::new(options);
-        manifest.version = 2;
-
-        // Add many table IDs
-        for i in 1..=20 {
-            manifest.add_table_id(TableId::from_u64(i * 10));
-        }
-
-        // Set active memtable
-        manifest.update_active_memtable_id(Some(TableId::from_u64(999)));
-
-        // Add many sealed memtables
-        for i in 1..=15 {
-            manifest.add_sealed_memtable_id(TableId::from_u64(i * 7));
-        }
-
-        manifest.update_crc32(0xDEADBEEF);
-
-        verify_manifest_round_trip(&manifest);
+        let options = DBOptions::new(PathBuf::from("/test/db"), 10, 1024 * 1024, 64);
+        let data = ManifestData {
+            version: 2,
+            options,
+            table_ids: vec![
+                TableId::from_u64(1),
+                TableId::from_u64(2),
+                TableId::from_u64(3),
+            ],
+            active_memtable_id: Some(TableId::from_u64(100)),
+            sealed_memtable_ids: vec![
+                TableId::from_u64(4),
+                TableId::from_u64(5),
+                TableId::from_u64(6),
+            ],
+            cumulative_crc32: 98765,
+            next_table_id: 101,
+        };
+        verify_manifest_round_trip(&data);
     }
 }

@@ -98,7 +98,7 @@ impl DiskTable {
             partition_index_footers,
         })
     }
-    pub async fn build(dir: PathBuf, id: TableId, memtable: ROMemtable) -> anyhow::Result<()> {
+    pub async fn build(dir: PathBuf, id: TableId, memtable: &ROMemtable) -> anyhow::Result<()> {
         // create the directory if it doesn't exist
         tokio::fs::create_dir_all(&dir).await?;
         tokio::fs::create_dir_all(dir.join("tmp")).await?;
@@ -796,6 +796,7 @@ mod tests {
             id,
             num_partitions,
             data,
+            path: PathBuf::new(),
         }
     }
 
@@ -827,7 +828,7 @@ mod tests {
         );
 
         // Build
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -858,7 +859,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -892,7 +893,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -925,7 +926,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -949,7 +950,7 @@ mod tests {
             vec![((Bytes::from("key1"), 10), Value::Tombstone)],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -983,7 +984,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1033,7 +1034,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1085,7 +1086,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1136,7 +1137,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1178,7 +1179,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1220,7 +1221,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1263,7 +1264,7 @@ mod tests {
 
         let memtable = create_test_memtable(id, num_partitions, entries);
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1298,7 +1299,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1331,7 +1332,7 @@ mod tests {
 
         let memtable = create_test_memtable(id, num_partitions, entries);
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1366,7 +1367,7 @@ mod tests {
 
         let memtable = create_test_memtable(id, num_partitions, entries);
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1409,7 +1410,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1456,7 +1457,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1499,7 +1500,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1548,7 +1549,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1597,7 +1598,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1641,7 +1642,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1685,7 +1686,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1742,7 +1743,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1790,7 +1791,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1826,7 +1827,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1860,7 +1861,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -1950,7 +1951,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2009,7 +2010,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2074,7 +2075,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2125,7 +2126,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2166,7 +2167,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2214,7 +2215,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2253,7 +2254,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2300,7 +2301,7 @@ mod tests {
             )],
         );
 
-        let result = DiskTable::build(temp_dir.path().to_path_buf(), id, memtable).await;
+        let result = DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable).await;
         // Should handle zero-length keys
         assert!(result.is_ok());
 
@@ -2330,7 +2331,7 @@ mod tests {
             )],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2372,7 +2373,7 @@ mod tests {
             ],
         );
 
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2408,7 +2409,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 
@@ -2444,7 +2445,7 @@ mod tests {
         }
 
         let memtable = create_test_memtable(id, num_partitions, entries);
-        DiskTable::build(temp_dir.path().to_path_buf(), id, memtable)
+        DiskTable::build(temp_dir.path().to_path_buf(), id, &memtable)
             .await
             .unwrap();
 

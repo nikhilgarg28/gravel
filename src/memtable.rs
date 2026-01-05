@@ -1,5 +1,5 @@
 use crate::error::{GravelError, GravelResult, InternalError};
-use crate::table::{ROTable, Table, TableId, Value};
+use crate::table::{ROTable, Table, TableId, Value, WriteBatch};
 use crate::utils;
 use anyhow::Result;
 use bytes::Bytes;
@@ -14,17 +14,20 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock};
 
-#[derive(Clone)]
+// "GRVL"
+// Every wal entry starts with this magic bytes
+const MAGIC_BYTES: [u8; 8] = [0x47, 0x52, 0x56, 0x4C, 0x00, 0x00, 0x00, 0x00];
+
 pub struct Memtable {
     id: TableId,
     num_partitions: u64,
     // Key is (partition, hash(key), key, ordinal) tuple for BTreeMap ordering
     // Partition allows easy per-partition dumping to disk
-    data: Arc<RwLock<BTreeMap<(u64, u64, Bytes, u64), Value>>>,
-    wal: Arc<WAL>,
-    sealed: Arc<RwLock<bool>>,
-    size: Arc<RwLock<u64>>,  // approx size of the space in bytes
-    count: Arc<RwLock<u64>>, // number of entries
+    data: RwLock<BTreeMap<(u64, u64, Bytes, u64), Value>>,
+    wal: WAL,
+    sealed: RwLock<bool>,
+    size: RwLock<u64>,  // approx size of the space in bytes
+    count: RwLock<u64>, // number of entries
 }
 
 impl Memtable {
@@ -32,26 +35,57 @@ impl Memtable {
         self.id
     }
 
-    pub async fn open(id: TableId, data_dir: PathBuf, num_partitions: u64) -> Result<Self> {
-        Self::open_with_crc32(id, data_dir, num_partitions, 0).await
-    }
-
-    pub async fn open_with_crc32(
+    pub async fn new(
         id: TableId,
         data_dir: PathBuf,
         num_partitions: u64,
         initial_crc32: u32,
+        flush_interval_ms: Option<u64>,
     ) -> Result<Self> {
         let wal_path = data_dir.join(format!("{}.wal", id.as_u64()));
+        let wal = WAL::create(wal_path, initial_crc32, flush_interval_ms).await?;
         Ok(Self {
             id,
             num_partitions,
-            data: Arc::new(RwLock::new(BTreeMap::new())),
-            wal: Arc::new(WAL::create(wal_path, initial_crc32).await?),
-            sealed: Arc::new(RwLock::new(false)),
-            size: Arc::new(RwLock::new(0)),
-            count: Arc::new(RwLock::new(0)),
+            data: RwLock::new(BTreeMap::new()),
+            wal,
+            sealed: RwLock::new(false),
+            size: RwLock::new(0),
+            count: RwLock::new(0),
         })
+    }
+
+    /// Open a memtable from an existing WAL file, populating it with entries from the WAL.
+    /// Returns the memtable and the final CRC32 from the WAL.
+    pub async fn open(
+        id: TableId,
+        data_dir: PathBuf,
+        num_partitions: u64,
+        expected_initial_crc32: u32,
+        flush_interval_ms: Option<u64>,
+    ) -> Result<(Self, u32)> {
+        let wal_path = data_dir.join(format!("{}.wal", id.as_u64()));
+        let (entries, final_crc32) = WAL::open(wal_path, expected_initial_crc32).await?;
+
+        let memtable = Self {
+            id,
+            num_partitions,
+            data: RwLock::new(BTreeMap::new()),
+            wal: WAL::create(
+                data_dir.join(format!("{}.wal", id.as_u64())),
+                final_crc32,
+                flush_interval_ms,
+            )
+            .await?,
+            sealed: RwLock::new(false),
+            size: RwLock::new(0),
+            count: RwLock::new(0),
+        };
+
+        // Apply entries to memtable
+        memtable.apply(entries).await?;
+
+        Ok((memtable, final_crc32))
     }
 
     pub async fn size(&self) -> u64 {
@@ -63,10 +97,7 @@ impl Memtable {
 
     /// Apply replayed entries to memtable (for recovery)
     /// This bypasses the sealed check and WAL writing
-    pub async fn apply_replayed_entries(
-        &self,
-        entries: Vec<(Bytes, u64, Value)>,
-    ) -> GravelResult<()> {
+    async fn apply(&self, entries: Vec<(Bytes, u64, Value)>) -> GravelResult<()> {
         let mut data_guard = self.data.write().await;
         let mut total_size_delta: i64 = 0;
         let mut new_entries = 0;
@@ -102,63 +133,32 @@ impl Memtable {
         Ok(())
     }
 
-    pub async fn seal(&self) -> GravelResult<Memtable> {
+    /// Seal the memtable, consuming it and returning a read-only view.
+    /// This moves the data out of the memtable without cloning.
+    pub async fn seal(self) -> GravelResult<ROMemtable> {
         let mut sealed_guard = self.sealed.write().await;
         *sealed_guard = true;
-        Ok(self.clone())
+        drop(sealed_guard);
+
+        // Move data out of the memtable
+        let data = std::mem::take(&mut *self.data.write().await);
+
+        Ok(ROMemtable {
+            id: self.id,
+            num_partitions: self.num_partitions,
+            data,
+            path: self.wal.path().clone(),
+        })
     }
-    pub fn wal(&self) -> Arc<WAL> {
-        self.wal.clone()
+
+    pub async fn flush(&self) -> Result<u32> {
+        self.wal.flush().await
     }
 
-    pub async fn persist(&self, data_dir: PathBuf) -> Result<TableId> {
-        // Read all data from memtable
-        let data = self.data.read().await.clone();
-
-        // Create GravelTable file
-        let gravel_table_id = TableId::new();
-        let gravel_path = data_dir.join(format!("{}.grvl", gravel_table_id.as_u64()));
-
-        // For now, we'll write a simple format - this should be replaced with actual gravel format
-        // Write key-value pairs to the gravel file
-        // Format: num_entries, then for each entry:
-        //   - partition (u64)
-        //   - key_len (u64)
-        //   - key_bytes
-        //   - ordinal (u64)
-        //   - value_type (u8)
-        //   - value (if not tombstone)
-        // TODO: introduce proper file format
-        let mut file = fs::File::create(&gravel_path).await?;
-        // first write the number of entries
-        file.write_u64_le(data.len() as u64).await?;
-        // then write each entry (BTreeMap is already sorted by partition)
-        for ((partition, _, key, ordinal), value) in data.iter() {
-            // Write partition
-            file.write_u64_le(*partition).await?;
-            // Write key
-            file.write_u64_le(key.len() as u64).await?;
-            file.write_all(key.as_ref()).await?;
-            // Write ordinal
-            file.write_u64_le(*ordinal).await?;
-            // Write value
-            match value {
-                Value::Tombstone => {
-                    file.write_u8(0).await?;
-                }
-                Value::Data { bytes, expiry } => {
-                    file.write_u8(1).await?;
-                    // Write expiry (u32, 0 means no expiry)
-                    file.write_u32_le(expiry.map(|e| e.get()).unwrap_or(0))
-                        .await?;
-                    file.write_u64_le(bytes.len() as u64).await?;
-                    file.write_all(bytes.as_ref()).await?;
-                }
-            }
-        }
-
-        file.flush().await?;
-        Ok(gravel_table_id)
+    /// Get the final CRC32 from the WAL (used when sealing)
+    pub async fn wal_crc32(&self) -> Result<u32> {
+        self.wal.crc().await;
+        self.wal.flush().await
     }
 }
 
@@ -231,7 +231,7 @@ impl Table for Memtable {
         let mut total_size_delta: i64 = 0;
         let mut new_entries = 0;
 
-        for (key, ordinal, value) in batch.operations.iter() {
+        for (key, ordinal, value) in batch.entries().iter() {
             let partition = utils::partition(key, self.num_partitions);
             let key_hash = utils::hash(key);
             let map_key = (partition, key_hash.clone(), key.clone(), *ordinal);
@@ -260,93 +260,26 @@ impl Table for Memtable {
         drop(count_guard);
 
         // Write to WAL as a single batch entry
-        let mut file = self.wal.file.lock().await;
-
-        // Write batch marker
-        file.write_u8(1).await?; // 1 = batch
-
-        // Write number of operations
-        file.write_u32_le(batch.operations.len() as u32).await?;
-
-        // Build batch bytes for CRC32 calculation
-        let mut batch_bytes = Vec::new();
-        batch_bytes.push(1); // batch marker
-        batch_bytes.extend_from_slice(&(batch.operations.len() as u32).to_le_bytes());
-
-        // Write all operations
-        for (key, ordinal, value) in batch.operations.iter() {
-            // Write key_len, key, ordinal
-            file.write_u64_le(key.len() as u64).await?;
-            file.write_all(key).await?;
-            file.write_u64_le(*ordinal).await?;
-
-            // Add to batch_bytes for CRC32
-            batch_bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
-            batch_bytes.extend_from_slice(key);
-            batch_bytes.extend_from_slice(&ordinal.to_le_bytes());
-
-            // Write value
-            match value {
-                Value::Tombstone => {
-                    file.write_u8(0).await?;
-                    batch_bytes.push(0);
-                }
-                Value::Data { bytes, expiry } => {
-                    file.write_u8(1).await?;
-                    let expiry_raw = expiry.map(|e| e.get()).unwrap_or(0);
-                    file.write_u32_le(expiry_raw).await?;
-                    file.write_u64_le(bytes.len() as u64).await?;
-                    file.write_all(bytes).await?;
-
-                    // Add to batch_bytes for CRC32
-                    batch_bytes.push(1);
-                    batch_bytes.extend_from_slice(&expiry_raw.to_le_bytes());
-                    batch_bytes.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                    batch_bytes.extend_from_slice(bytes);
-                }
-            }
-        }
-
-        // Update CRC32
-        let mut crc32_guard = self.wal.crc32.write().await;
-        let mut hasher = Hasher::new_with_initial(*crc32_guard);
-        hasher.update(&batch_bytes);
-        *crc32_guard = hasher.finalize();
-        let current_crc32 = *crc32_guard;
-        drop(crc32_guard);
-
-        // Write CRC32 after batch
-        file.write_u32_le(current_crc32).await?;
-        file.flush().await?;
-        drop(file);
+        self.wal.write_batch(batch).await?;
 
         Ok(())
-    }
-
-    async fn seal(&self) -> GravelResult<Arc<dyn ROTable>> {
-        let mut sealed_guard = self.sealed.write().await;
-        *sealed_guard = true;
-        drop(sealed_guard);
-        // Return a read-only view of the Memtable
-        // TODO: don't clone here
-        let data = self.data.read().await.clone();
-        Ok(Arc::new(ROMemtable {
-            id: self.id,
-            num_partitions: self.num_partitions,
-            data,
-        }) as Arc<dyn ROTable>)
     }
 }
 
 // A read-only view of a sealed Memtable
 pub struct ROMemtable {
     pub id: TableId,
+    pub path: PathBuf,
     pub num_partitions: u64,
     pub data: BTreeMap<(u64, u64, Bytes, u64), Value>,
 }
 impl ROMemtable {
     pub fn inner(&self) -> &BTreeMap<(u64, u64, Bytes, u64), Value> {
         &self.data
+    }
+
+    pub async fn purge(&self) -> Result<()> {
+        WAL::purge(self.path.clone()).await
     }
 }
 
@@ -396,15 +329,32 @@ impl ROTable for ROMemtable {
 const WAL_VERSION: u32 = 1;
 
 pub struct WAL {
-    path: Arc<PathBuf>,
-    file: Arc<Mutex<File>>,
+    path: PathBuf,
+    file: Arc<Mutex<File>>, // File cannot be cloned, so we keep Arc here
     pos: AtomicU64,
-    crc32: Arc<RwLock<u32>>,
+    crc32: RwLock<u32>,
+    flush_interval_ms: Option<u64>, // None = flush on every write, Some(N) = background flush every N ms
+    flush_task_handle: Option<tokio::task::JoinHandle<()>>, // Handle to the background flush task
+}
+
+impl Drop for WAL {
+    fn drop(&mut self) {
+        // Abort the background flush task if it exists
+        if let Some(handle) = self.flush_task_handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl WAL {
     /// Create a new WAL file. Fails if the file already exists.
-    pub async fn create(path: PathBuf, initial_crc32: u32) -> Result<Self> {
+    /// If flush_interval_ms is Some(N), starts a background task to flush every N ms.
+    /// If flush_interval_ms is None, flushes on every write.
+    async fn create(
+        path: PathBuf,
+        initial_crc32: u32,
+        flush_interval_ms: Option<u64>,
+    ) -> Result<Self> {
         // Verify file doesn't exist
         if fs::metadata(&path).await.is_ok() {
             return Err(anyhow::anyhow!("WAL file already exists: {:?}", path));
@@ -420,19 +370,29 @@ impl WAL {
 
         // Presize the file to 1MB
         file.set_len(1024 * 1024).await?;
+        file.seek(SeekFrom::Start(8)).await?;
 
-        Ok(Self {
-            path: Arc::new(path),
-            file: Arc::new(Mutex::new(file)),
+        let mut wal = Self {
+            path,
+            file: Arc::new(Mutex::new(file)), // File cannot be cloned, so we keep Arc
             pos: AtomicU64::new(8),
-            crc32: Arc::new(RwLock::new(initial_crc32)),
-        })
+            crc32: RwLock::new(initial_crc32),
+            flush_interval_ms,
+            flush_task_handle: None,
+        };
+
+        // Start background flush task if interval is specified
+        if let Some(interval_ms) = flush_interval_ms {
+            wal.flush_task_handle = Some(wal.start_flush_task(interval_ms));
+        }
+
+        Ok(wal)
     }
 
     /// Open an existing WAL file, parse all entries, and return them along with the final CRC32.
     /// This is used during recovery to rebuild the memtable state.
     /// Verifies that the header's initial_crc32 matches the expected value.
-    pub async fn open(
+    async fn open(
         path: PathBuf,
         expected_initial_crc32: u32,
     ) -> Result<(Vec<(Bytes, u64, Value)>, u32)> {
@@ -445,6 +405,7 @@ impl WAL {
 
         // Read WAL header
         file.seek(SeekFrom::Start(0)).await?;
+        println!("Reading WAL header");
         let version = file.read_u32_le().await?;
         if version != WAL_VERSION {
             return Err(anyhow::anyhow!(
@@ -464,237 +425,210 @@ impl WAL {
             ));
         }
 
-        let initial_crc32 = header_initial_crc32;
+        let crc = header_initial_crc32;
 
         // Parse all entries
-        file.seek(SeekFrom::Start(8)).await?;
-        let mut replay_crc32 = initial_crc32;
+        // read entire WAL file into a buffer
+        let mut buffer = Vec::new();
+        println!("Reading WAL file into buffer");
+        file.read_to_end(&mut buffer).await?;
+        let mut replay_crc32 = crc;
         let mut entries = Vec::new();
 
+        fn read_u32(buffer: &[u8], cursor: &mut usize) -> u32 {
+            let value = u32::from_le_bytes([
+                buffer[*cursor],
+                buffer[*cursor + 1],
+                buffer[*cursor + 2],
+                buffer[*cursor + 3],
+            ]);
+            *cursor += 4;
+            value
+        }
+        fn read_u64(buffer: &[u8], cursor: &mut usize) -> u64 {
+            let value = u64::from_le_bytes([
+                buffer[*cursor],
+                buffer[*cursor + 1],
+                buffer[*cursor + 2],
+                buffer[*cursor + 3],
+                buffer[*cursor + 4],
+                buffer[*cursor + 5],
+                buffer[*cursor + 6],
+                buffer[*cursor + 7],
+            ]);
+            *cursor += 8;
+            value
+        }
+
+        let mut iter = 0;
+        let mut cursor = 0;
+
         loop {
-            // Try to read key_len
-            let key_len_result = file.read_u64_le().await;
-            if key_len_result.is_err() {
-                // End of file or error
+            // check if we can read the magic bytes
+            println!("Iteration: {}", iter);
+            if cursor + MAGIC_BYTES.len() > buffer.len() {
                 break;
             }
-            let key_len = key_len_result? as usize;
+            let len = MAGIC_BYTES.len();
+            let magic = (0..len).all(|i| buffer[cursor + i] == MAGIC_BYTES[i]);
+            println!("Magic: {:?}", magic);
+            if !magic {
+                break;
+            }
+            cursor += len;
+            iter += 1;
+            let mut hasher = Hasher::new_with_initial(replay_crc32);
+            let hasher_mut = &mut hasher;
+            // read batch marker
+            let start = cursor;
+            let batch_marker = buffer[cursor];
+            cursor += 1;
+            if batch_marker != 1 {
+                return Err(anyhow::anyhow!("Invalid batch marker: {}", batch_marker));
+            }
+            // read number of operations
+            let num_operations = read_u32(&buffer, &mut cursor);
+            assert!(num_operations > 0);
+            println!("Number of operations: {}", num_operations);
 
-            // Read key
-            let mut key_buf = vec![0u8; key_len];
-            file.read_exact(&mut key_buf).await?;
-            let key = Bytes::from(key_buf);
+            for _ in 0..num_operations {
+                // Try to read key_len
+                let key_len = read_u64(&buffer, &mut cursor) as usize;
 
-            // Read ordinal
-            let ordinal = file.read_u64_le().await?;
+                // Read key, ordinal and value
+                let key = Bytes::copy_from_slice(&buffer[cursor..cursor + key_len]);
+                cursor += key_len;
 
-            // Read value type
-            let value_type = file.read_u8().await?;
-
-            // Build entry bytes for CRC32 verification (up to value type)
-            let mut entry_bytes = Vec::new();
-            entry_bytes.extend_from_slice(&(key_len as u64).to_le_bytes());
-            entry_bytes.extend_from_slice(&key);
-            entry_bytes.extend_from_slice(&ordinal.to_le_bytes());
-            entry_bytes.push(value_type);
-
-            let value = if value_type == 0 {
-                // Tombstone
-                Value::Tombstone
-            } else {
-                // Data
-                let expiry_raw = file.read_u32_le().await?;
-                let expiry = if expiry_raw == 0 {
-                    None
-                } else {
-                    std::num::NonZeroU32::new(expiry_raw)
+                let ordinal = read_u64(&buffer, &mut cursor);
+                let value_type = buffer[cursor];
+                cursor += 1;
+                let value = match value_type {
+                    0 => Value::Tombstone,
+                    1 => {
+                        let expiry_raw = read_u32(&buffer, &mut cursor);
+                        let expiry = if expiry_raw == 0 {
+                            None
+                        } else {
+                            std::num::NonZeroU32::new(expiry_raw)
+                        };
+                        let value_len = read_u64(&buffer, &mut cursor) as usize;
+                        let bytes = Bytes::copy_from_slice(&buffer[cursor..cursor + value_len]);
+                        cursor += value_len;
+                        Value::Data { bytes, expiry }
+                    }
+                    _ => return Err(anyhow::anyhow!("Invalid value type: {}", value_type)),
                 };
-                let value_len = file.read_u64_le().await? as usize;
-                let mut value_buf = vec![0u8; value_len];
-                file.read_exact(&mut value_buf).await?;
-                let bytes = Bytes::from(value_buf);
-
-                // Add expiry and value_len to entry_bytes for CRC32
-                entry_bytes.extend_from_slice(&expiry_raw.to_le_bytes());
-                entry_bytes.extend_from_slice(&(value_len as u64).to_le_bytes());
-                entry_bytes.extend_from_slice(&bytes);
-
-                Value::Data { bytes, expiry }
-            };
-
-            // Read stored CRC32
-            let stored_crc32 = file.read_u32_le().await?;
+                entries.push((key, ordinal, value));
+                hasher_mut.update(&buffer[start..cursor]);
+            }
+            let stored_crc32 = read_u32(&buffer, &mut cursor);
 
             // Calculate expected CRC32
-            let mut hasher = Hasher::new_with_initial(replay_crc32);
-            hasher.update(&entry_bytes);
             let expected_crc32 = hasher.finalize();
 
-            // Verify CRC32
+            // CRC32 mismatch - stop here, don't include this entry
             if stored_crc32 != expected_crc32 {
-                // CRC32 mismatch - stop here, don't include this entry
+                // TODO: return error
                 break;
             }
-
-            // Update replay CRC32
-            replay_crc32 = expected_crc32;
-
-            // Add entry
-            entries.push((key, ordinal, value));
+            replay_crc32 = stored_crc32;
         }
 
         Ok((entries, replay_crc32))
     }
 
-    pub(crate) async fn append(&self, key: Bytes, ordinal: u64, value: Value) -> Result<()> {
+    async fn append(&self, key: Bytes, ordinal: u64, value: Value) -> Result<()> {
         // Build entry bytes for CRC32 calculation
-        let mut entry_bytes = Vec::new();
-        entry_bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
-        entry_bytes.extend_from_slice(&key);
-        entry_bytes.extend_from_slice(&ordinal.to_le_bytes());
+        let mut batch = WriteBatch::new();
+        batch.append(key, ordinal, value);
+        self.write_batch(batch).await?;
+        Ok(())
+    }
+    /// Write a batch of operations to the WAL as a single atomic entry
+    async fn write_batch(&self, batch: crate::table::WriteBatch) -> Result<()> {
+        // Build batch bytes for CRC32 calculation
+        let mut buf = Vec::new();
+        buf.push(1); // batch marker
+        buf.extend_from_slice(&(batch.entries().len() as u32).to_le_bytes());
 
-        match &value {
-            Value::Tombstone => {
-                entry_bytes.push(0);
-            }
-            Value::Data { bytes, expiry } => {
-                entry_bytes.push(1);
-                entry_bytes.extend_from_slice(&expiry.map(|e| e.get()).unwrap_or(0).to_le_bytes());
-                entry_bytes.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-                entry_bytes.extend_from_slice(bytes);
+        // Write all operations
+        for (key, ordinal, value) in batch.entries().iter() {
+            // Write key_len, key, ordinal
+            buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            buf.extend_from_slice(key);
+            buf.extend_from_slice(&ordinal.to_le_bytes());
+
+            // Write value
+            match value {
+                Value::Tombstone => {
+                    buf.push(0);
+                }
+                Value::Data { bytes, expiry } => {
+                    let expiry_raw = expiry.map(|e| e.get()).unwrap_or(0);
+                    buf.push(1);
+                    buf.extend_from_slice(&expiry_raw.to_le_bytes());
+                    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(&bytes);
+                }
             }
         }
 
         // Update CRC32
         let mut crc32_guard = self.crc32.write().await;
         let mut hasher = Hasher::new_with_initial(*crc32_guard);
-        hasher.update(&entry_bytes);
+        hasher.update(&buf);
         *crc32_guard = hasher.finalize();
         let current_crc32 = *crc32_guard;
+        buf.extend_from_slice(&current_crc32.to_le_bytes());
+        let mut file = self.file.lock().await;
+        file.write_all(&MAGIC_BYTES).await?;
+        file.write_all(&buf).await?;
         drop(crc32_guard);
 
-        // Write entry data
-        let mut file = self.file.lock().await;
-        file.write_all(&entry_bytes).await?;
-        // Write CRC32 after entry
-        file.write_u32_le(current_crc32).await?;
-        // TODO: maybe don't flush on every append?
-        file.flush().await?;
+        // Flush if flush_interval_ms is None (sync mode)
+        // Otherwise, let the background flush task handle it
+        if self.flush_interval_ms.is_none() {
+            file.flush().await?;
+        }
 
         Ok(())
     }
 
-    pub fn crc32(&self) -> u32 {
-        // This is a synchronous getter, but we need async for RwLock
-        // We'll need to make this async or use a different approach
-        // For now, let's make it async
-        unimplemented!("Use crc32_async instead")
-    }
-
-    pub async fn crc32_async(&self) -> u32 {
+    async fn crc(&self) -> u32 {
         *self.crc32.read().await
     }
 
-    pub async fn flush(&self) -> Result<u32> {
-        let mut file = self.file.lock().await;
+    /// Internal flush method - only visible within memtable module
+    async fn flush(&self) -> Result<u32> {
+        let file = self.file.lock().await;
         file.sync_all().await?;
         Ok(*self.crc32.read().await)
     }
-}
 
-impl WAL {
-    pub fn path(&self) -> Arc<PathBuf> {
-        self.path.clone()
+    /// Start a background task to periodically flush the WAL
+    /// Returns the JoinHandle which can be used to abort the task
+    fn start_flush_task(&self, interval_ms: u64) -> tokio::task::JoinHandle<()> {
+        let file = self.file.clone();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(tokio::time::Duration::from_millis(interval_ms));
+
+            loop {
+                interval.tick().await;
+                let file_guard = file.lock().await;
+                if let Err(e) = file_guard.sync_all().await {
+                    eprintln!("Failed to flush WAL: {}", e);
+                }
+            }
+        })
+    }
+    fn path(&self) -> &PathBuf {
+        &self.path
     }
 
-    pub async fn replay(&self) -> Result<(Vec<(Bytes, u64, Value)>, u32)> {
-        // Header is already read during open, so we start at position 8
-        let mut file = self.file.lock().await;
-        file.seek(SeekFrom::Start(8)).await?;
-
-        // Initialize replay CRC32 from current WAL CRC32 (which was set from header)
-        let initial_crc32 = *self.crc32.read().await;
-        let mut replay_crc32 = initial_crc32;
-        let mut entries = Vec::new();
-
-        loop {
-            // Try to read key_len
-            let key_len_result = file.read_u64_le().await;
-            if key_len_result.is_err() {
-                // End of file or error
-                break;
-            }
-            let key_len = key_len_result? as usize;
-
-            // Read key
-            let mut key_buf = vec![0u8; key_len];
-            file.read_exact(&mut key_buf).await?;
-            let key = Bytes::from(key_buf);
-
-            // Read ordinal
-            let ordinal = file.read_u64_le().await?;
-
-            // Read value type
-            let value_type = file.read_u8().await?;
-
-            // Build entry bytes for CRC32 verification (up to value type)
-            let mut entry_bytes = Vec::new();
-            entry_bytes.extend_from_slice(&(key_len as u64).to_le_bytes());
-            entry_bytes.extend_from_slice(&key);
-            entry_bytes.extend_from_slice(&ordinal.to_le_bytes());
-            entry_bytes.push(value_type);
-
-            let value = if value_type == 0 {
-                // Tombstone
-                Value::Tombstone
-            } else {
-                // Data
-                let expiry_raw = file.read_u32_le().await?;
-                let expiry = if expiry_raw == 0 {
-                    None
-                } else {
-                    std::num::NonZeroU32::new(expiry_raw)
-                };
-                let value_len = file.read_u64_le().await? as usize;
-                let mut value_buf = vec![0u8; value_len];
-                file.read_exact(&mut value_buf).await?;
-                let bytes = Bytes::from(value_buf);
-
-                // Add expiry and value_len to entry_bytes for CRC32
-                entry_bytes.extend_from_slice(&expiry_raw.to_le_bytes());
-                entry_bytes.extend_from_slice(&(value_len as u64).to_le_bytes());
-                entry_bytes.extend_from_slice(&bytes);
-
-                Value::Data { bytes, expiry }
-            };
-
-            // Complete entry_bytes for CRC32
-            if value_type != 0 {
-                // Already added above
-            }
-
-            // Read stored CRC32
-            let stored_crc32 = file.read_u32_le().await?;
-
-            // Calculate expected CRC32
-            let mut hasher = Hasher::new_with_initial(replay_crc32);
-            hasher.update(&entry_bytes);
-            let expected_crc32 = hasher.finalize();
-
-            // Verify CRC32
-            if stored_crc32 != expected_crc32 {
-                // CRC32 mismatch - stop here, don't include this entry
-                break;
-            }
-
-            // Update replay CRC32
-            replay_crc32 = expected_crc32;
-
-            // Add entry
-            entries.push((key, ordinal, value));
-        }
-
-        Ok((entries, replay_crc32))
+    async fn purge(path: PathBuf) -> Result<()> {
+        tokio::fs::remove_file(&path).await?;
+        Ok(())
     }
 }
 
@@ -713,8 +647,10 @@ mod tests {
 
         // Create WAL with initial CRC32
         let initial_crc32 = 12345;
-        let wal = WAL::create(wal_path.clone(), initial_crc32).await.unwrap();
-        assert_eq!(wal.crc32_async().await, initial_crc32);
+        let wal = WAL::create(wal_path.clone(), initial_crc32, None)
+            .await
+            .unwrap();
+        assert_eq!(wal.crc().await, initial_crc32);
 
         // Verify header was written correctly
         let mut file = tokio::fs::File::open(&wal_path).await.unwrap();
@@ -726,7 +662,7 @@ mod tests {
         wal.append(Bytes::from("key1"), 1, Value::Tombstone)
             .await
             .unwrap();
-        let crc32_after = wal.crc32_async().await;
+        let crc32_after = wal.crc().await;
         assert_ne!(crc32_after, initial_crc32);
 
         // Verify flush returns CRC32
@@ -739,7 +675,9 @@ mod tests {
         let wal_path = temp_dir.path().join("test.wal");
 
         let initial_crc32 = 100;
-        let wal = WAL::create(wal_path.clone(), initial_crc32).await.unwrap();
+        let wal = WAL::create(wal_path.clone(), initial_crc32, None)
+            .await
+            .unwrap();
 
         // Write entries of different types
         let expected_entries = vec![
@@ -768,7 +706,7 @@ mod tests {
                 .unwrap();
         }
 
-        let final_crc32 = wal.crc32_async().await;
+        let final_crc32 = wal.crc().await;
 
         // Replay and verify all entries
         let (entries, replay_crc32) = WAL::open(wal_path, initial_crc32).await.unwrap();
@@ -803,6 +741,8 @@ mod tests {
         for entry in &expected_entries {
             let mut hasher = Hasher::new_with_initial(current_crc);
             let mut entry_bytes = Vec::new();
+            entry_bytes.push(1); // batch marker
+            entry_bytes.extend_from_slice(&(1u32).to_le_bytes()); // number of operations
             entry_bytes.extend_from_slice(&(entry.0.len() as u64).to_le_bytes());
             entry_bytes.extend_from_slice(&entry.0);
             entry_bytes.extend_from_slice(&entry.1.to_le_bytes());
@@ -828,7 +768,9 @@ mod tests {
         let wal_path = temp_dir.path().join("test.wal");
 
         let initial_crc32 = 0;
-        let _wal = WAL::create(wal_path.clone(), initial_crc32).await.unwrap();
+        let _wal = WAL::create(wal_path.clone(), initial_crc32, None)
+            .await
+            .unwrap();
 
         // Replay empty WAL
         let (entries, replay_crc32) = WAL::open(wal_path, initial_crc32).await.unwrap();
@@ -843,7 +785,9 @@ mod tests {
 
         // Create WAL with initial CRC32
         let initial_crc32 = 1000;
-        let wal = WAL::create(wal_path.clone(), initial_crc32).await.unwrap();
+        let wal = WAL::create(wal_path.clone(), initial_crc32, None)
+            .await
+            .unwrap();
         wal.append(Bytes::from("key1"), 1, Value::Tombstone)
             .await
             .unwrap();
@@ -886,7 +830,7 @@ mod tests {
 
         // Create first WAL
         let initial_crc32_1 = 1000;
-        let wal1 = WAL::create(wal_path1.clone(), initial_crc32_1)
+        let wal1 = WAL::create(wal_path1.clone(), initial_crc32_1, None)
             .await
             .unwrap();
         wal1.append(Bytes::from("key1"), 1, Value::Tombstone)
@@ -895,7 +839,9 @@ mod tests {
         let final_crc32_1 = wal1.flush().await.unwrap();
 
         // Create second WAL chaining from first WAL's final CRC32
-        let wal2 = WAL::create(wal_path2.clone(), final_crc32_1).await.unwrap();
+        let wal2 = WAL::create(wal_path2.clone(), final_crc32_1, None)
+            .await
+            .unwrap();
         wal2.append(Bytes::from("key2"), 2, Value::Tombstone)
             .await
             .unwrap();

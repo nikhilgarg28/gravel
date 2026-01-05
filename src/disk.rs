@@ -12,7 +12,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter}
 use uuid::Uuid;
 
 const L2_ALIGNMENT: u64 = 1024; // 1KB
-const NUM_PARTITIONS: u64 = 64;
 pub struct DiskTable {
     id: TableId,
     num_partitions: u64,
@@ -447,8 +446,6 @@ async fn write_footer(
     println!("writing footer: {:?}", footer);
     footer.write(writer).await
 }
-
-// EF is now defined in ef.rs module
 
 // compile time assert that the struct is exactly 64 bytes
 const _: () = assert!(
@@ -1152,6 +1149,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, 10);
+        assert_eq!(results[1].0, 20);
+        // do one more scan starting from 21 with limit 2
+        let results = disk_table
+            .scan(&Bytes::from("key1"), 21, 30, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 30);
     }
 
     #[tokio::test]
@@ -1344,11 +1350,11 @@ mod tests {
     async fn test_multiple_groups() {
         let temp_dir = TempDir::new().unwrap();
         let id = TableId::new();
-        let num_partitions = 4;
+        let num_partitions = 2;
 
-        // Create 50 entries (will span multiple groups)
+        // Create 100 entries (will span multiple groups)
         let mut entries = Vec::new();
-        for i in 0..50 {
+        for i in 0..100 {
             entries.push((
                 (Bytes::from("key1"), i as u64),
                 Value::Data {
@@ -1369,10 +1375,10 @@ mod tests {
             .unwrap();
 
         let results = disk_table
-            .scan(&Bytes::from("key1"), 0, 49, None)
+            .scan(&Bytes::from("key1"), 0, 100, None)
             .await
             .unwrap();
-        assert_eq!(results.len(), 50);
+        assert_eq!(results.len(), 100);
     }
 
     #[tokio::test]

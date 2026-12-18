@@ -121,12 +121,23 @@ async fn main() -> Result<()> {
         !model || cfg!(feature = "bench-metrics"),
         "--index-model requires --features bench-metrics"
     );
+    let policy = if std::env::args().any(|s| s == "--paged") {
+        gravel::IndexResidency::Paged { min_level: 0 }
+    } else if std::env::args().any(|s| s == "--offsets") {
+        gravel::IndexResidency::Offsets { min_level: 0 }
+    } else {
+        gravel::IndexResidency::Full
+    };
+    anyhow::ensure!(
+        model || policy == gravel::IndexResidency::Full,
+        "residency flags require --index-model"
+    );
     let points = if quick { 2048 } else { 32768 };
     let samples = if quick { 64 } else { 2048 };
     let rows = points + points / 256 * ORDINALS;
     if model {
         println!(
-            "runs,rows,case,samples,index_heap_bytes,oldest_groups,oldest_probes,oldest_reads,oldest_exact_predecessors"
+            "runs,rows,case,samples,index_heap_bytes,oldest_groups,oldest_probes,oldest_reads,oldest_exact_predecessors,storage,total_index_reads,total_data_reads"
         );
     } else {
         println!(
@@ -157,13 +168,15 @@ async fn main() -> Result<()> {
             // Each fixture starts with a fresh manifest and publishes run 1 first.
             gravel::metrics::track_index(1);
         }
+        opts.index_residency = policy;
         let db = DB::open(opts).await?;
         #[cfg(feature = "bench-metrics")]
         let heap = gravel::metrics::take().index_bytes;
         #[cfg(feature = "bench-metrics")]
         if model {
             let groups = gravel::metrics::take_index().groups;
-            assert!(groups > 0 && groups * 64 <= heap);
+            assert!(groups > 0 && heap > 0);
+            let storage = db.run_stats().await[0].index;
             for case in [Case::Newest, Case::Oldest, Case::Miss, Case::AbsentOrdinal] {
                 let n = if matches!(case, Case::Miss) {
                     samples * 16
@@ -174,6 +187,15 @@ async fn main() -> Result<()> {
                     run(&db, case, &query(case, sample, points, runs)).await?;
                 }
                 let m = gravel::metrics::take_index();
+                let total = gravel::metrics::take();
+                if storage == gravel::ResidentIndex::Offsets {
+                    assert_eq!(m.reads, m.predecessors);
+                }
+                if storage == gravel::ResidentIndex::Paged {
+                    assert_eq!(total.index_reads, total.groups);
+                } else {
+                    assert_eq!(total.index_reads, 0);
+                }
                 assert!(m.predecessors <= m.probes);
                 if matches!(case, Case::Oldest | Case::AbsentOrdinal) {
                     assert_eq!(m.predecessors, n);
@@ -185,8 +207,8 @@ async fn main() -> Result<()> {
                     assert_eq!(m.probes, 0);
                 }
                 println!(
-                    "{runs},{rows},{case:?},{n},{heap},{groups},{},{},{}",
-                    m.probes, m.reads, m.predecessors
+                    "{runs},{rows},{case:?},{n},{heap},{groups},{},{},{},{storage:?},{},{}",
+                    m.probes, m.reads, m.predecessors, total.index_reads, total.reads
                 );
             }
             continue;

@@ -8,6 +8,7 @@ pub struct Counters {
     pub groups: u64,
     pub reads: u64,
     pub index_bytes: usize,
+    pub index_reads: u64,
 }
 
 thread_local! {

@@ -119,72 +119,73 @@ impl DB {
         );
         let mut runs = Runs::default();
         let mut pending = VecDeque::new();
-        let (mut manifest, wal, wal_bytes, active) =
-            if let Some(manifest) = ManifestData::load(&options).await? {
-                for &id in &manifest.table_ids {
-                    let table = DiskTable::open(id, dir.clone())
-                        .await
-                        .with_context(|| format!("opening table {id}"))?;
-                    ensure!(
-                        table.partitions() == options.num_partitions,
-                        "table partition count mismatch"
-                    );
-                    runs.push(table, options.link_runs);
-                }
-                let mut crc = manifest.cumulative_crc32;
-                for &id in &manifest.sealed_memtable_ids {
-                    let (entries, end_crc) = Wal::open(dir.join(format!("{id}.wal")), crc).await?;
-                    let mut sealed = Memtable::new(id, options.num_partitions);
-                    sealed.apply(&entries);
-                    let sealed = Arc::new(sealed);
-                    pending.push_back((sealed, end_crc));
-                    crc = end_crc;
-                }
-                let id = manifest.active_memtable_id.context("missing active WAL")?;
-                let (wal, entries, bytes) = Wal::resume(
-                    dir.join(format!("{id}.wal")),
-                    crc,
-                    options.wal_fsync_interval_ms,
-                )
-                .await?;
-                let mut active = Memtable::new(id, options.num_partitions);
-                active.apply(&entries);
-                (manifest, wal, bytes, active)
-            } else {
-                let mut files = fs::read_dir(dir).await?;
-                while let Some(file) = files.next_entry().await? {
-                    let name = file.file_name();
-                    let name = name.to_string_lossy();
-                    ensure!(
-                        !name.ends_with(".grvl") && (!name.ends_with(".wal") || name == "1.wal"),
-                        "missing manifest for existing database"
-                    );
-                }
-                let id = TableId::from_u64(1);
-                let manifest = ManifestData {
-                    version: 2,
-                    options: options.clone(),
-                    table_ids: Vec::new(),
-                    active_memtable_id: Some(id),
-                    sealed_memtable_ids: Vec::new(),
-                    cumulative_crc32: 0,
-                    next_table_id: 2,
-                };
-                // An interrupted initial creation may leave an empty WAL. Never
-                // overwrite existing records when the manifest is missing.
-                let path = dir.join("1.wal");
-                let wal = if fs::try_exists(&path).await? {
-                    ensure!(
-                        fs::metadata(&path).await?.len() == 8,
-                        "missing manifest for existing WAL"
-                    );
-                    Wal::resume(path, 0, options.wal_fsync_interval_ms).await?.0
-                } else {
-                    Wal::create(path, 0, options.wal_fsync_interval_ms).await?
-                };
-                manifest.publish().await?;
-                (manifest, wal, 0, Memtable::new(id, options.num_partitions))
+        let (mut manifest, wal, wal_bytes, active) = if let Some(manifest) =
+            ManifestData::load(&options).await?
+        {
+            for &id in &manifest.table_ids {
+                let table = DiskTable::open_with_index(id, dir.clone(), options.index_residency)
+                    .await
+                    .with_context(|| format!("opening table {id}"))?;
+                ensure!(
+                    table.partitions() == options.num_partitions,
+                    "table partition count mismatch"
+                );
+                runs.push(table, options.link_runs);
+            }
+            let mut crc = manifest.cumulative_crc32;
+            for &id in &manifest.sealed_memtable_ids {
+                let (entries, end_crc) = Wal::open(dir.join(format!("{id}.wal")), crc).await?;
+                let mut sealed = Memtable::new(id, options.num_partitions);
+                sealed.apply(&entries);
+                let sealed = Arc::new(sealed);
+                pending.push_back((sealed, end_crc));
+                crc = end_crc;
+            }
+            let id = manifest.active_memtable_id.context("missing active WAL")?;
+            let (wal, entries, bytes) = Wal::resume(
+                dir.join(format!("{id}.wal")),
+                crc,
+                options.wal_fsync_interval_ms,
+            )
+            .await?;
+            let mut active = Memtable::new(id, options.num_partitions);
+            active.apply(&entries);
+            (manifest, wal, bytes, active)
+        } else {
+            let mut files = fs::read_dir(dir).await?;
+            while let Some(file) = files.next_entry().await? {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                ensure!(
+                    !name.ends_with(".grvl") && (!name.ends_with(".wal") || name == "1.wal"),
+                    "missing manifest for existing database"
+                );
+            }
+            let id = TableId::from_u64(1);
+            let manifest = ManifestData {
+                version: 2,
+                options: options.clone(),
+                table_ids: Vec::new(),
+                active_memtable_id: Some(id),
+                sealed_memtable_ids: Vec::new(),
+                cumulative_crc32: 0,
+                next_table_id: 2,
             };
+            // An interrupted initial creation may leave an empty WAL. Never
+            // overwrite existing records when the manifest is missing.
+            let path = dir.join("1.wal");
+            let wal = if fs::try_exists(&path).await? {
+                ensure!(
+                    fs::metadata(&path).await?.len() == 8,
+                    "missing manifest for existing WAL"
+                );
+                Wal::resume(path, 0, options.wal_fsync_interval_ms).await?.0
+            } else {
+                Wal::create(path, 0, options.wal_fsync_interval_ms).await?
+            };
+            manifest.publish().await?;
+            (manifest, wal, 0, Memtable::new(id, options.num_partitions))
+        };
         let retired = runs.trim(options.cache_limits);
         if retired != 0 {
             manifest.table_ids.drain(..retired);
@@ -243,6 +244,19 @@ impl DB {
         // Complete interrupted builds before accepting more writes.
         db.0.drain().await?;
         Ok(db)
+    }
+
+    /// Published immutable runs, oldest first. Reading these counters never
+    /// forces publication or reads index pages from disk.
+    pub async fn run_stats(&self) -> Vec<crate::RunStats> {
+        self.0
+            .view
+            .read()
+            .await
+            .runs
+            .tables()
+            .map(|t| t.stats())
+            .collect()
     }
 
     /// Sync all prior writes and wait for their publication as immutable tables.
@@ -447,7 +461,7 @@ impl Inner {
             },
         )
         .await?;
-        let table = DiskTable::open(id, dir.clone()).await?;
+        let table = DiskTable::open_with_index(id, dir.clone(), options.index_residency).await?;
         let replacement = current.replace(span.clone(), table, options.link_runs);
         let retired = {
             let mut writer = self.writer.lock().await;
@@ -474,7 +488,7 @@ impl Inner {
         let mut after_flush = false;
         loop {
             let mut rewrite = false;
-            let (sealed, crc, dir) = {
+            let (sealed, crc, options) = {
                 let mut writer = self.writer.lock().await;
                 writer.check()?;
                 if !compact && (after_flush || writer.pending.is_empty()) {
@@ -510,12 +524,9 @@ impl Inner {
                 let Some((sealed, crc)) = writer.pending.front() else {
                     return Ok(());
                 };
-                (
-                    sealed.clone(),
-                    *crc,
-                    writer.manifest.options.data_dir.clone(),
-                )
+                (sealed.clone(), *crc, writer.manifest.options.clone())
             };
+            let dir = options.data_dir.clone();
             after_flush = true;
             let id = sealed.id;
             let current = self.view.read().await.runs.clone();
@@ -531,7 +542,7 @@ impl Inner {
                 } else {
                     DiskTable::build(dir.clone(), id, &sealed).await?;
                 }
-                DiskTable::open(id, dir.clone()).await
+                DiskTable::open_with_index(id, dir.clone(), options.index_residency).await
             }
             .await;
             // Only the builder mutates immutable runs. Assemble the next
@@ -542,7 +553,7 @@ impl Inner {
                 current.as_ref().clone()
             };
             drop(current);
-            let options = self.writer.lock().await.manifest.options.clone();
+
             let disk = match result {
                 Ok(table) => table,
                 Err(err) => return self.writer.lock().await.record(Err(err)),

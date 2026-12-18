@@ -73,6 +73,7 @@ struct Point {
 }
 type Matches = Vec<(usize, Option<Bytes>)>;
 enum Request {
+    Stats(Reply<Vec<crate::RunStats>>),
     Many(Vec<Point>, Reply<Matches>),
     Get(Bytes, u64, u64, Reply<Option<Bytes>>),
     Scan(Bytes, u64, u64, Option<usize>, Reply<Vec<(u64, Bytes)>>),
@@ -261,6 +262,15 @@ impl ShardedDB {
         .await
     }
 
+    /// Immutable runs in one shard, in visibility order from oldest to newest.
+    /// An uninitialized shard returns an empty list without creating a DB.
+    pub async fn run_stats(&self, shard: usize) -> GravelResult<Vec<crate::RunStats>> {
+        if shard >= self.shards {
+            return Err(anyhow::anyhow!("invalid shard").into());
+        }
+        self.call(shard, Request::Stats).await
+    }
+
     /// Wait for all prior requests on every worker and publish their tables.
     pub async fn flush(&self) -> GravelResult<()> {
         self.maintain(false).await
@@ -443,6 +453,10 @@ async fn serve(
                 }
                 if shards[slot].is_none() {
                     match op {
+                        Request::Stats(tx) => {
+                            let _ = tx.send(Ok(vec![]));
+                            continue;
+                        }
                         Request::Scan(_, _, _, _, tx) => {
                             let _ = tx.send(Ok(vec![]));
                             continue;
@@ -465,6 +479,9 @@ async fn serve(
                 drop(foreground.spawn(async move {
                     let _permit = permit;
                     match op {
+                        Request::Stats(tx) => {
+                            let _ = tx.send(Ok(db.run_stats().await));
+                        }
                         Request::Scan(k, min, max, limit, tx) => {
                             let _ = tx.send(db.scan(&k, min, max, limit).await);
                         }

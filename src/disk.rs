@@ -23,7 +23,7 @@ pub struct DiskTable {
     id: TableId,
     num_partitions: u64,
     l0_efs: Vec<EF>,
-    l1_groups: Vec<Vec<Group>>,
+    l1_groups: Index,
     data_file: Arc<std::fs::File>,
     data_len: u64,
 }
@@ -37,6 +37,8 @@ pub(crate) enum Build<'a> {
     },
 }
 
+mod residency;
+use residency::{Index, Scratch};
 mod merge;
 use merge::Merge;
 
@@ -46,10 +48,31 @@ impl DiskTable {
     }
 
     pub async fn open(id: TableId, dir: PathBuf) -> anyhow::Result<Self> {
+        Self::open_with_index(id, dir, crate::IndexResidency::Full).await
+    }
+
+    pub(crate) fn stats(&self) -> crate::RunStats {
+        crate::RunStats {
+            id: self.id.as_u64(),
+            level: self.level,
+            file_bytes: self.file_bytes,
+            group_bytes: self.l1_groups.heap_bytes(),
+            index: self.l1_groups.mode(),
+        }
+    }
+
+    pub(crate) async fn open_with_index(
+        id: TableId,
+        dir: PathBuf,
+        policy: crate::IndexResidency,
+    ) -> anyhow::Result<Self> {
         let index_path = dir.join(format!("{}.index.grvl", id.as_u64()));
         let data_path = dir.join(format!("{}.data.grvl", id.as_u64()));
 
-        let index = tokio::fs::read(&index_path).await?;
+        use tokio::io::AsyncReadExt;
+        let mut index_file = File::open(&index_path).await?;
+        let mut index = Vec::new();
+        index_file.read_to_end(&mut index).await?;
         ensure!(index.len() >= 64 + 12, "short index file");
         let (body, checksum) = index.split_at(index.len() - 4);
         ensure!(
@@ -159,30 +182,28 @@ impl DiskTable {
         // original v2 representation stays unchanged on disk.
         let mut end = data_len;
         for group in l1_groups.iter_mut().flatten().rev() {
-            let start = u64::from(group.l2_offset);
-            ensure!(start + 8 < end, "invalid block offsets");
-            let len = end - start;
-            group.frame_bytes = if len < 1 << 24 {
-                len.to_le_bytes()[..3].try_into()?
-            } else {
-                [0; 3]
-            };
-            end = start;
+            group.frame_bytes = residency::frame_size(group.l2_offset, end)?;
+            end = group.l2_offset.into();
         }
         ensure!(end == 0, "invalid first block offset");
         #[cfg(feature = "bench-metrics")]
         crate::metrics::observe(id, |m| {
             m.groups += l1_groups.iter().map(Vec::len).sum::<usize>();
         });
+        let l1_groups = Index::build(
+            l1_groups,
+            &partition_index_footers,
+            index,
+            index_file.into_std().await,
+            data_len,
+            policy,
+            level,
+        )?;
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| {
             m.index_bytes += l0_efs.capacity() * size_of::<EF>()
                 + l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
-                + l1_groups.capacity() * size_of::<Vec<Group>>()
-                + l1_groups
-                    .iter()
-                    .map(|v| v.capacity() * size_of::<Group>())
-                    .sum::<usize>();
+                + l1_groups.heap_bytes();
         });
         Ok(Self {
             incarnation: crate::block_cache::incarnation(),
@@ -932,7 +953,7 @@ impl DiskTable {
 
         // Get partition's EF and groups
         let ef = &self.l0_efs[partition as usize];
-        let groups = &self.l1_groups[partition as usize];
+        let mut scratch = Scratch::default();
 
         // Find candidate groups using EF
         #[cfg(feature = "bench-metrics")]
@@ -940,19 +961,26 @@ impl DiskTable {
             m.probes += 1;
             m.predecessors += u64::from(ef.upper_bound_exact(signature) > 0);
         });
-        let (start, end) = ef.upper_bound_approx_range(signature, 4);
-        assert!(
-            start <= end && end <= groups.len(),
-            "start: {}, end: {}, groups.len: {}",
-            start,
-            end,
-            groups.len()
-        );
-        let start = start.saturating_sub(1);
-        for group in &groups[start..end] {
+        // Only the fully resident index benefits from trading extra
+        // fingerprint probes for skipping Elias–Fano low-bit refinement.
+        let width = if matches!(self.l1_groups, Index::Full(_)) {
+            4
+        } else {
+            0
+        };
+        let (start, end) = ef.upper_bound_approx_range(signature, width);
+        for i in start.saturating_sub(1)..end {
+            let group = self
+                .l1_groups
+                .group(partition as usize, i, ef.len(), &mut scratch)
+                .await?;
             #[cfg(feature = "bench-metrics")]
             crate::metrics::record(|m| m.groups += 1);
-            let lanes = group.matching_lanes::<0xffff>(fp);
+            let lanes = if matches!(self.l1_groups, Index::Offsets(_)) {
+                ((1u64 << (2 * group.num_entries)) - 1) & 0x5555_5555_5555_5555
+            } else {
+                group.matching_lanes::<0xffff>(fp)
+            };
             if lanes == 0 {
                 continue;
             }
@@ -965,7 +993,7 @@ impl DiskTable {
             } else {
                 #[cfg(feature = "bench-metrics")]
                 crate::metrics::observe(self.id, |m| m.reads += 1);
-                self.load_group(group, key, ordinal, ordinal, capacity)
+                self.load_group(&group, key, ordinal, ordinal, capacity)
                     .await?
                     .pop()
                     .map(|(_, v)| v)
@@ -999,24 +1027,30 @@ impl DiskTable {
 
         // Get partition's EF and groups
         let ef = &self.l0_efs[partition as usize];
-        let groups = &self.l1_groups[partition as usize];
+        let mut scratch = Scratch::default();
 
         // Find candidate groups using EF
         let start = ef.upper_bound_exact(sig_min).saturating_sub(1);
-        let end = ef.upper_bound_exact(sig_max).min(groups.len());
+        let end = ef.upper_bound_exact(sig_max);
 
         let mut results = Vec::new();
 
         // Check each candidate group
-        for group in &groups[start..end] {
+        for i in start..end {
+            let group = self
+                .l1_groups
+                .group(partition as usize, i, ef.len(), &mut scratch)
+                .await?;
             #[cfg(feature = "bench-metrics")]
             crate::metrics::record(|m| m.groups += 1);
             // The predecessor group often belongs to an unrelated key,
             // especially in older runs. Only a full key comparison proves a hit.
-            if !group.may_contain_range(key_hash, o_min, o_max) {
+            if !matches!(self.l1_groups, Index::Offsets(_))
+                && !group.may_contain_range(key_hash, o_min, o_max)
+            {
                 continue;
             }
-            results.extend(self.read_group(group, key, o_min, o_max).await?);
+            results.extend(self.read_group(&group, key, o_min, o_max).await?);
             // Check if we've hit the limit
             if let Some(lim) = limit {
                 if results.len() >= lim {

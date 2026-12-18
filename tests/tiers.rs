@@ -158,3 +158,148 @@ async fn invalid_or_oversized_jobs_do_not_merge() {
     assert_eq!(files(&dir).len(), 4);
     check(&db, 3).await;
 }
+
+#[tokio::test]
+async fn cold_indexes_span_pages_partitions_and_reopen() {
+    use gravel::{IndexResidency, ResidentIndex};
+    let dir = TempDir::new().unwrap();
+    let mut opts = config(&dir, 2);
+    let db = DB::open(opts.clone()).await.unwrap();
+    let key = Bytes::from("large");
+    let mut b = WriteBatch::new();
+    for i in 0..4001u64 {
+        b.set(
+            key.clone(),
+            i * 2,
+            Bytes::from(i.to_le_bytes().to_vec()),
+            None,
+        );
+    }
+    b.set(key.clone(), u64::MAX, "last".into(), None);
+    for i in 0..300 {
+        b.set(
+            format!("other{i}").into(),
+            0,
+            Bytes::from(i.to_string()),
+            None,
+        );
+    }
+    db.update(b).await.unwrap();
+    db.flush().await.unwrap();
+    let full = db.run_stats().await[0].group_bytes;
+    drop(db);
+    for (policy, actual) in [
+        (
+            IndexResidency::Offsets { min_level: 0 },
+            ResidentIndex::Offsets,
+        ),
+        (IndexResidency::Paged { min_level: 0 }, ResidentIndex::Paged),
+        (IndexResidency::Full, ResidentIndex::Full),
+    ] {
+        opts.index_residency = policy;
+        let db = DB::open(opts.clone()).await.unwrap();
+        let stats = db.run_stats().await;
+        assert_eq!(stats[0].index, actual);
+        if actual != ResidentIndex::Full {
+            assert!(stats[0].group_bytes < full / 4);
+        }
+        for i in [0u64, 27, 28, 1791, 1792, 3584, 4000] {
+            assert_eq!(
+                db.get(&key, i * 2).await.unwrap().unwrap().as_ref(),
+                i.to_le_bytes()
+            );
+            assert_eq!(db.get(&key, i * 2 + 1).await.unwrap(), None);
+        }
+        assert_eq!(db.get(&key, u64::MAX).await.unwrap(), Some("last".into()));
+        for i in 0..300 {
+            assert_eq!(
+                db.get(&format!("other{i}").into(), 0).await.unwrap(),
+                Some(i.to_string().into())
+            );
+        }
+        let scan = db.scan(&key, 1, 8001, None).await.unwrap();
+        assert_eq!(scan.len(), 4000);
+        assert!(
+            scan.iter()
+                .enumerate()
+                .all(|(i, (o, v))| *o == 2 * (i + 1) as u64
+                    && v.as_ref() == ((i + 1) as u64).to_le_bytes())
+        );
+        assert_eq!(db.scan(&key, 1, 8001, Some(50)).await.unwrap(), scan[..50]);
+    }
+}
+
+#[tokio::test]
+async fn cold_tiers_promote_and_keep_recent_run_resident() {
+    use gravel::{IndexResidency, ResidentIndex};
+    for (policy, actual) in [
+        (
+            IndexResidency::Offsets { min_level: 1 },
+            ResidentIndex::Offsets,
+        ),
+        (IndexResidency::Paged { min_level: 1 }, ResidentIndex::Paged),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let mut opts = config(&dir, 2);
+        opts.index_residency = policy;
+        let db = DB::open(opts.clone()).await.unwrap();
+        for n in 0..9 {
+            append(&db, n).await;
+            check(&db, n).await;
+        }
+        drop(db);
+        let db = DB::open(opts).await.unwrap();
+        let stats = db.run_stats().await;
+        assert_eq!(
+            stats.iter().map(|s| (s.level, s.index)).collect::<Vec<_>>(),
+            vec![(3, actual), (0, ResidentIndex::Full)]
+        );
+        db.compact().await.unwrap();
+        check(&db, 8).await;
+        assert_eq!(db.run_stats().await[0].index, actual);
+    }
+}
+
+#[tokio::test]
+async fn paged_checksum_failure_is_an_error_even_after_open() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = config(&dir, 2);
+    opts.index_residency = gravel::IndexResidency::Paged { min_level: 0 };
+    opts.num_partitions = 1;
+    let db = DB::open(opts).await.unwrap();
+    append(&db, 0).await;
+    let path = dir.path().join("1.index.grvl");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[9] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let err = db.get(&"list".into(), 0).await.unwrap_err();
+    assert!(err.to_string().contains("index page checksum"), "{err}");
+}
+
+#[tokio::test]
+async fn threshold_rotation_alone_promotes_and_reopens() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = config(&dir, 2);
+    opts.max_memtable_size = 1;
+    let db = DB::open(opts.clone()).await.unwrap();
+    for i in 0..2 {
+        let mut b = WriteBatch::new();
+        b.set("auto".into(), i, "value".into(), None);
+        db.update(b).await.unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if db.run_stats().await.iter().any(|s| s.level == 1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(db.run_stats().await.len(), 1);
+    assert_eq!(db.scan(&"auto".into(), 0, 1, None).await.unwrap().len(), 2);
+}

@@ -288,3 +288,53 @@ async fn cached_slices_survive_rewrites_without_shadowing_newer_values() {
     db.close().await.unwrap();
     assert_eq!(pinned, a);
 }
+
+#[tokio::test]
+async fn tiered_shard_stats_and_decoded_cache_follow_rewrites() {
+    use gravel::{Compaction, IndexResidency, ResidentIndex};
+    for policy in [
+        IndexResidency::Paged { min_level: 1 },
+        IndexResidency::Offsets { min_level: 1 },
+    ] {
+        let dir = TempDir::new().unwrap();
+        let mut opts = options(&dir);
+        opts.db.index_residency = policy;
+        opts.db.compaction = Compaction::Tiered {
+            fan_in: 2,
+            max_input_bytes: 1 << 20,
+        };
+        opts.db.max_memtable_size = 1 << 20;
+        opts.decoded_cache_bytes = 1 << 20;
+        let db = ShardedDB::open(opts.clone()).await.unwrap();
+        let key = Bytes::from("chain");
+        let shard = db.shard_for(&key);
+        assert!(db.run_stats(opts.shards).await.is_err());
+        assert!(db.run_stats(shard).await.unwrap().is_empty());
+        for n in 0..5 {
+            let mut b = WriteBatch::new();
+            for j in 0..85 {
+                b.set(key.clone(), j, Bytes::from(format!("{n}-{j}")), None);
+            }
+            db.update(b).await.unwrap();
+            db.flush().await.unwrap();
+            let expected: Vec<_> = (0..85)
+                .map(|j| Some(Bytes::from(format!("{n}-{j}"))))
+                .collect();
+            let points: Vec<_> = (0..85).map(|j| (key.clone(), j)).collect();
+            for _ in 0..2 {
+                assert_eq!(db.get_many(&points).await.unwrap(), expected);
+            }
+        }
+        let stats = db.run_stats(shard).await.unwrap();
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].level, 2);
+        assert_ne!(stats[0].index, ResidentIndex::Full);
+        assert_eq!(stats[1].index, ResidentIndex::Full);
+        db.close().await.unwrap();
+        opts.workers = 1;
+        let db = ShardedDB::open(opts).await.unwrap();
+        assert_eq!(db.get(&key, 83).await.unwrap(), Some("4-83".into()));
+        assert_eq!(db.run_stats(shard).await.unwrap().len(), 2);
+        db.close().await.unwrap();
+    }
+}

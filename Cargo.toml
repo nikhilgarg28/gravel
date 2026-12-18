@@ -2,6 +2,9 @@
 name = "gravel"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "A hash-based LSM key-value store with ordered scans within a key"
+repository = "https://github.com/nikhilgarg28/gravel"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

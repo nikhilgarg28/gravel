@@ -4,7 +4,10 @@ Run from the repository root on an otherwise idle host.
 
 ```sh
 cargo bench --locked --bench reads > timing.csv
+cargo bench --locked --bench reads -- --unlinked > unlinked.csv
 cargo bench --locked --bench reads --features bench-metrics > counts.csv
+cargo bench --locked --bench reads --features bench-metrics -- --unlinked > unlinked-counts.csv
+cargo bench --locked --bench shards > workers.csv
 ```
 
 Add `-- --quick` to smoke-test the fixture. CI checks results and
@@ -12,7 +15,12 @@ logical work without enforcing a latency threshold. The quick fixture
 allows up to four compressed group reads for 64 absent-key scans across
 eight runs. Build output goes to stderr.
 
-See the [v2 results](results.md) for measurements and comparison commits.
+See [routing and worker measurements](routing.md) for the current design.
+The [earlier fingerprint study](results.md) predates cross-run filtering.
+Use the specified revisions to reproduce the historical results. The CSV
+redirections above write into the repository root, outside this directory.
+
+## Single database
 
 The harness writes a deterministic set of 32-byte keys, then flushes and
 reopens it. The same 40,960 records are distributed across one or eight
@@ -40,11 +48,22 @@ measure cold-device latency or concurrent throughput.
 build for latency comparisons to keep counter updates out of the timed path.
 
 - `index_heap_bytes` counts the capacities of reopened group, partition
-  vector and Elias–Fano allocations. It excludes allocator overhead, the
+  vector, Elias–Fano and interleaved filter allocations. It excludes allocator overhead, the
   database itself, transient buffers and OS caches.
 - `probes`, `groups` and `reads` count immutable runs probed, candidate
   groups inspected and compressed groups requested during the measured
-  calls. Divide by `samples` to compare logical work per call. One group
-  request reads a header and a compressed payload. The OS may serve both
-  entirely from cache. These counts do not measure physical I/O or CPU
+  calls. Divide by `samples` to compare logical work per call. Ordinary groups
+  use one read for the header and compressed payload. The OS may serve
+  the request entirely from cache. These counts do not measure physical I/O or CPU
   cache misses.
+
+## Sharded database
+
+The `shards` harness builds 8,192 eight-byte keys with deterministic 256-byte
+values on 64 shards and reopens the same data with one and four workers.
+A single-thread caller runtime runs 32 concurrent clients. Each sends
+eight warmup requests per case. Each measured case covers 65,536 keys
+using individual misses, individual hits or batches of 32 misses. Percentiles
+time each API call, including queueing, with correctness checked afterwards.
+Use `--features io-uring` to test automatic selection on Linux. The worker
+backend list is printed to stderr. Use `-- --quick` for a smaller smoke test.

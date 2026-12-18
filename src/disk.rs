@@ -48,7 +48,7 @@ impl DiskTable {
     }
 
     pub async fn open(id: TableId, dir: PathBuf) -> anyhow::Result<Self> {
-        Self::open_with_index(id, dir, crate::IndexResidency::Full).await
+        Self::open_with_index(id, dir, crate::IndexResidency::default()).await
     }
 
     pub(crate) fn stats(&self) -> crate::RunStats {
@@ -1230,7 +1230,10 @@ mod tests {
         DiskTable::build(dir.path().to_owned(), id, &memtable)
             .await
             .unwrap();
-        let table = DiskTable::open(id, dir.path().to_owned()).await.unwrap();
+        let table =
+            DiskTable::open_with_index(id, dir.path().to_owned(), crate::IndexResidency::Full)
+                .await
+                .unwrap();
         #[cfg(feature = "bench-metrics")]
         crate::metrics::take();
         assert!(table.get(&absent, 0).await.unwrap().is_none());

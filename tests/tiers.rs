@@ -173,6 +173,7 @@ async fn cold_indexes_span_pages_partitions_and_reopen() {
     use gravel::{IndexResidency, ResidentIndex};
     let dir = TempDir::new().unwrap();
     let mut opts = config(&dir, 2);
+    opts.index_residency = IndexResidency::Full;
     let db = DB::open(opts.clone()).await.unwrap();
     let key = Bytes::from("large");
     let mut b = WriteBatch::new();

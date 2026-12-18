@@ -338,3 +338,59 @@ async fn tiered_shard_stats_and_decoded_cache_follow_rewrites() {
         db.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn default_layout_keeps_runs_local_to_active_shards() {
+    use gravel::{IndexResidency, ResidentIndex};
+    let dir = TempDir::new().unwrap();
+    let mut opts = ShardOptions::new(DBOptions::new(dir.path().into(), 4, 4096, 4), 2);
+    assert_eq!(opts.shards, 256);
+    assert_eq!(
+        opts.db.index_residency,
+        IndexResidency::Offsets { min_level: 0 }
+    );
+    let db = ShardedDB::open(opts.clone()).await.unwrap();
+    // Two shards owned by the same worker still publish independently.
+    let mut keys = vec![];
+    for shard in [0, 254] {
+        let key = (0..100_000)
+            .map(|i| Bytes::from(i.to_string()))
+            .find(|key| db.shard_for(key) == shard)
+            .unwrap();
+        db.update(put(key.clone(), 1)).await.unwrap();
+        keys.push((shard, key));
+    }
+    db.flush().await.unwrap();
+    assert!(!dir.path().join("shard-00001").exists());
+    for (shard, _) in &keys {
+        let path = dir.path().join(format!("shard-{shard:05}"));
+        assert!(path.join("manifest").is_file());
+        assert!(
+            path.read_dir().unwrap().any(|f| f
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|s| s == "wal"))
+        );
+        let runs = db.run_stats(*shard).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].index, ResidentIndex::Offsets);
+        for suffix in ["data", "index"] {
+            assert!(path.join(format!("{}.{suffix}.grvl", runs[0].id)).is_file());
+        }
+    }
+    db.close().await.unwrap();
+    opts.workers = 3;
+    let db = ShardedDB::open(opts).await.unwrap();
+    for (shard, key) in keys {
+        assert_eq!(
+            db.run_stats(shard).await.unwrap()[0].index,
+            ResidentIndex::Offsets
+        );
+        assert_eq!(
+            db.get(&key, 1).await.unwrap().unwrap(),
+            1u64.to_le_bytes().as_slice()
+        );
+    }
+    db.close().await.unwrap();
+}

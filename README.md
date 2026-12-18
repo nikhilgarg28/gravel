@@ -73,7 +73,9 @@ cache.close().await?;
   space. Without limits all records are retained until overwritten, expired
   or deleted. Settings apply per shard, including the memtable threshold.
 - **Sizing.** Unused shards allocate no database files. Each initialized
-  shard needs a lock, a WAL and a descriptor per open immutable run.
+  shard has its own directory, lock, manifest and WAL. Each immutable run
+  has its own data and index file pair, even on the same worker. Each
+  run keeps a data descriptor open. Compaction never crosses shards.
   Budget for all shards and concurrent builds. Small caches may benefit
   from fewer shards. Closing publishes even a small active table, so reuse
   the handle. Share it with `Arc`, stop new work and call `close()` on
@@ -152,8 +154,8 @@ Elias–Fano directory in memory and honor `link_runs`.
 
 | Mode | What stays resident | Cost of a point probe after Bloom filtering |
 | --- | --- | --- |
-| `Full` (default) | 64-byte fingerprint groups | Fingerprint matches proceed to data |
-| `Offsets { min_level }` | Four-byte data offsets plus partition boundaries | Exact predecessor, then a data lookup even on many misses |
+| `Full` | 64-byte fingerprint groups | Fingerprint matches proceed to data |
+| `Offsets { min_level }` (default at 0) | Four-byte data offsets plus partition boundaries | Exact predecessor, then a data lookup even on many misses |
 | `Paged { min_level }` | Page checksums and boundary metadata | Exact predecessor, then a checksummed index read of up to 4 KiB before fingerprint filtering |
 
 Offsets work well for dense point hits. For sparse ordinals, an existing

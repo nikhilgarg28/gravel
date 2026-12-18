@@ -8,6 +8,9 @@ cargo bench --locked --bench reads -- --unlinked > unlinked.csv
 cargo bench --locked --bench reads --features bench-metrics > counts.csv
 cargo bench --locked --bench reads --features bench-metrics -- --unlinked > unlinked-counts.csv
 cargo bench --locked --bench shards > workers.csv
+cargo bench --locked --bench scaling > scaling.csv
+cargo bench --locked --bench scaling -- --sustained > sustained.csv
+cargo bench --locked --bench components > components.csv
 ```
 
 Add `-- --quick` to smoke-test the fixture. CI checks results and
@@ -15,7 +18,9 @@ logical work without enforcing a latency threshold. The quick fixture
 allows up to four compressed group reads for 64 absent-key scans across
 eight runs. Build output goes to stderr.
 
-See [routing and worker measurements](routing.md) for the current design.
+See [the worker and read profile](scaling.md) for CPU accounting, batch sizes,
+prefetch and decoded caching. The [routing study](routing.md) measures filters
+and the earlier worker implementation.
 The [earlier fingerprint study](results.md) predates cross-run filtering.
 Use the specified revisions to reproduce the historical results. The CSV
 redirections above write into the repository root, outside this directory.

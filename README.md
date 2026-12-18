@@ -27,6 +27,7 @@ let mut storage = DBOptions::new(dir.path().to_owned(), 3, 2 << 20, 8);
 storage.cache_limits = Some(CacheLimits { max_runs: 8, max_bytes: 64 << 20 });
 let mut options = ShardOptions::new(storage, 2);
 options.shards = 16;
+options.decoded_cache_bytes = 4 << 20; // 4 MiB of decoded payload per worker
 let cache = ShardedDB::open(options).await?;
 
 let mut write = WriteBatch::new();
@@ -57,6 +58,13 @@ cache.close().await?;
   target one logical shard. Check `shard_for` to partition independent
   writes. Cross-shard batches fail before any write. Scan endpoints are
   inclusive and limits apply after deletion and expiry checks.
+- **Hot data.** `decoded_cache_bytes` defaults to zero. Set a per-worker
+  budget to keep validated decoded groups in a FIFO. Point hits reuse the
+  fingerprint matches to locate rows. Returned `Bytes` values share the
+  group, so even a small value can keep it alive after eviction or close.
+  Budget separately for these handles, in-flight requests, cache metadata
+  (including 112 bytes of offsets per group) and the OS page cache.
+  Uncached reads copy the selected value out of scratch space.
 - **Retention.** Setting `cache_limits` authorizes permanent FIFO eviction
   on open and publication. Gravel removes whole oldest runs, including live
   values. A run larger than the byte budget can evict the entire shard.
@@ -84,7 +92,8 @@ aligned cache line contains the relevant words. False positives go through
 the normal index and full-key checks. Older v2 files without filters always
 participate. Set `link_runs = false` to keep these filters out of RAM on
 reopen. New files still include them. The [benchmarks](benches/README.md)
-include [the RAM tradeoff and worker measurements](benches/routing.md).
+include [filter costs](benches/routing.md) and a
+[worker scaling and read profile](benches/scaling.md).
 
 By default there is no automatic physical compaction. For a store without
 FIFO eviction, `db.compact().await?` merges each shard's runs and active
@@ -98,7 +107,7 @@ the largest decoded partition and a hash per distinct output key. The v2
 table format uses 32-bit offsets. Keep each shard's compressed live data
 and index individually below 4 GiB if you intend to compact. FIFO caches
 use eviction instead and reject compaction on initialized shards.
-
+See [deployment requirements](PRODUCTION.md) for the remaining work.
 
 ## Standalone storage and persistence
 

@@ -43,6 +43,8 @@ sizes or runs can require more cache lines.
 
 ## ShardedDB with 32 concurrent callers
 
+See [the follow-up profile](scaling.md) for scheduling costs and updated results.
+
 The [worker trials](workers.csv) include routing, backpressure, task
 scheduling, the reply channel and any disk reads. Call latency is in
 nanoseconds. Throughput counts keys per second and includes generating

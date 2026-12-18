@@ -119,18 +119,17 @@ impl DB {
         );
         let mut runs = Runs::default();
         let mut pending = VecDeque::new();
-        let (mut manifest, wal, wal_bytes, active) = if let Some(manifest) =
-            ManifestData::load(&options).await?
-        {
+        let recovered = ManifestData::load(&options).await?;
+        let (mut manifest, wal, wal_bytes, active) = if let Some(manifest) = recovered {
             for &id in &manifest.table_ids {
-                let table = DiskTable::open_with_index(id, dir.clone(), options.index_residency)
+                let table = DiskTable::open_for_db(id, &options)
                     .await
                     .with_context(|| format!("opening table {id}"))?;
                 ensure!(
                     table.partitions() == options.num_partitions,
                     "table partition count mismatch"
                 );
-                runs.push(table, options.link_runs);
+                runs.push(table);
             }
             let mut crc = manifest.cumulative_crc32;
             for &id in &manifest.sealed_memtable_ids {
@@ -482,8 +481,8 @@ impl Inner {
             },
         )
         .await?;
-        let table = DiskTable::open_with_index(id, dir.clone(), options.index_residency).await?;
-        let replacement = current.replace(span.clone(), table, options.link_runs);
+        let table = DiskTable::open_for_db(id, &options).await?;
+        let replacement = current.replace(span.clone(), table);
         let retired = {
             let mut writer = self.writer.lock().await;
             writer.check()?;
@@ -563,7 +562,7 @@ impl Inner {
                 } else {
                     DiskTable::build(dir.clone(), id, &sealed).await?;
                 }
-                DiskTable::open_with_index(id, dir.clone(), options.index_residency).await
+                DiskTable::open_for_db(id, &options).await
             }
             .await;
             // Only the builder mutates immutable runs. Assemble the next
@@ -579,7 +578,7 @@ impl Inner {
                 Ok(table) => table,
                 Err(err) => return self.writer.lock().await.record(Err(err)),
             };
-            runs.push(disk, options.link_runs);
+            runs.push(disk);
             let evicted = runs.trim(options.cache_limits);
             let mut writer = self.writer.lock().await;
             writer.check()?;

@@ -129,11 +129,8 @@ impl Runs {
         self.0.iter().flat_map(|b| b.tables.iter())
     }
 
-    pub(crate) fn push(&mut self, mut table: DiskTable, link: bool) {
-        let mut filter = std::mem::take(&mut table.filter);
-        if !link {
-            filter.clear();
-        }
+    pub(crate) fn push(&mut self, mut table: DiskTable) {
+        let filter = std::mem::take(&mut table.filter);
         self.append(Arc::new(table), filter.into_iter());
     }
 
@@ -232,12 +229,7 @@ impl Runs {
     }
 
     /// Share untouched bands and rebuild only those intersecting the merge.
-    pub(crate) fn replace(
-        &self,
-        span: std::ops::Range<usize>,
-        replacement: DiskTable,
-        link: bool,
-    ) -> Self {
+    pub(crate) fn replace(&self, span: std::ops::Range<usize>, replacement: DiskTable) -> Self {
         let mut result = Self::default();
         let mut replacement = Some(replacement);
         let mut base = 0;
@@ -250,7 +242,7 @@ impl Runs {
                 for (lane, table) in band.tables.iter().enumerate() {
                     let i = base + lane;
                     if i == span.start {
-                        result.push(replacement.take().unwrap(), link);
+                        result.push(replacement.take().unwrap());
                     }
                     if !span.contains(&i) {
                         let filter = (0..band.words).map(|j| {

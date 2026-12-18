@@ -1,7 +1,7 @@
 # Read benchmarks
 
-See [tiered compaction, residency and a 1 GiB working set](tiers.md) for the
-latest measurements.
+See [bottommost versus all offsets](residency.md) and
+[tiered compaction, residency and a 1 GiB working set](tiers.md).
 
 Run from the repository root on an otherwise idle host.
 
@@ -15,6 +15,7 @@ cargo bench --locked --bench scaling > scaling.csv
 cargo bench --locked --bench scaling -- --sustained > sustained.csv
 cargo bench --locked --bench components > components.csv
 cargo bench --locked --bench tiers > tiers.csv
+cargo bench --locked --features bench-metrics --bench residency > bottommost.csv
 cargo bench --locked --bench working_set -- --small > small.csv
 cargo bench --locked --bench working_set > large.csv
 ```

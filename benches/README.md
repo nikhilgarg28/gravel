@@ -1,0 +1,46 @@
+# Read benchmarks
+
+Run from the repository root on an otherwise idle host.
+
+```sh
+cargo bench --locked --bench reads > timing.csv
+cargo bench --locked --bench reads --features bench-metrics > counts.csv
+```
+
+Add `-- --quick` to smoke-test the fixture. CI checks results without
+enforcing a latency threshold. Build output goes to stderr.
+
+The harness writes a deterministic set of 32-byte keys, then flushes and
+reopens it. The same 40,960 records are distributed across one or eight
+immutable runs with 16 partitions each. There are 32,768 singletons and
+128 lists with 64 ordinals each. Every list belongs to one run. Values
+are pseudorandom bytes, either 160 or 1,120 bytes long. This is a synthetic
+workload, with no application data or captured queries.
+
+The single-thread Tokio runtime issues one public API call at a time.
+The OS page cache is warm after population. Blocking file reads still
+use Tokio's blocking pool. Each case warms up with up to 256 calls, then
+takes 2,048 samples (32,768 for point misses). Query construction and exact
+verification of every result occur outside the timed region. Each row reports
+nearest-rank p50, p95 and p99 in nanoseconds. Timings include scheduling,
+checksums, decompression and returning owned results. These results do not
+measure cold-device latency or concurrent throughput.
+
+- `Newest` and `Oldest` hit singletons in the newest and oldest run.
+- `Miss` looks up absent keys.
+- `Scan8` reads eight consecutive ordinals at a variable offset.
+- `ScanMiss` requests the same range shape for absent list keys.
+
+`index_file_bytes` sums the on-disk index files. The optional
+`bench-metrics` feature fills the remaining four fields. Use the default
+build for latency comparisons to keep counter updates out of the timed path.
+
+- `index_heap_bytes` counts the capacities of reopened group, partition
+  vector and Elias–Fano allocations. It excludes allocator overhead, the
+  database itself, transient buffers and OS caches.
+- `probes`, `groups` and `reads` count immutable runs probed, candidate
+  groups inspected and compressed groups requested during the measured
+  calls. Divide by `samples` to compare logical work per call. One group
+  request reads a header and a compressed payload. The OS may serve both
+  entirely from cache. These counts do not measure physical I/O or CPU
+  cache misses.

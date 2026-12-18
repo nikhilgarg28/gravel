@@ -36,6 +36,14 @@ pub struct EliasFanoU128 {
 }
 
 impl EliasFanoU128 {
+    #[cfg(feature = "bench-metrics")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.lows.data.capacity() * size_of::<u64>()
+            + self.highs.words.capacity() * size_of::<u64>()
+            + self.highs.prefix_ones.capacity() * size_of::<u32>()
+            + self.highs.blocks.capacity() * size_of::<Select0Block>()
+    }
+
     pub fn build(sorted: &[u128]) -> Self {
         // println!("building ef with sorted: {:?}", sorted);
         let n = sorted.len();

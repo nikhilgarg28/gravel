@@ -106,6 +106,16 @@ impl DiskTable {
             l0_efs.push(ef);
             l1_groups.push(groups);
         }
+        #[cfg(feature = "bench-metrics")]
+        crate::metrics::record(|m| {
+            m.index_bytes += l0_efs.capacity() * size_of::<EF>()
+                + l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
+                + l1_groups.capacity() * size_of::<Vec<Group>>()
+                + l1_groups
+                    .iter()
+                    .map(|v| v.capacity() * size_of::<Group>())
+                    .sum::<usize>();
+        });
         Ok(Self {
             id,
             num_partitions,
@@ -499,6 +509,8 @@ fn read_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io
 
 impl DiskTable {
     async fn read_group(&self, group: &Group) -> anyhow::Result<Vec<(Bytes, u64, Value)>> {
+        #[cfg(feature = "bench-metrics")]
+        crate::metrics::record(|m| m.reads += 1);
         let file = self.data_file.clone();
         let offset = group.l2_offset as u64;
         let data_len = self.data_len;
@@ -648,6 +660,8 @@ impl PartitionIndexFooter {
 impl ROTable for DiskTable {
     async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Value>> {
         // Compute partition and hash
+        #[cfg(feature = "bench-metrics")]
+        crate::metrics::record(|m| m.runs += 1);
         let partition = utils::partition(key, self.num_partitions);
         let key_hash = utils::hash(key);
 
@@ -671,6 +685,8 @@ impl ROTable for DiskTable {
         );
         let start = start.saturating_sub(1);
         for group in &groups[start..end] {
+            #[cfg(feature = "bench-metrics")]
+            crate::metrics::record(|m| m.groups += 1);
             // Check fingerprint for early termination
             let mut fingerprint_match = false;
             for i in 0..group.num_entries as usize {
@@ -705,6 +721,8 @@ impl ROTable for DiskTable {
         if o_min > o_max || limit == Some(0) {
             return Ok(Vec::new());
         }
+        #[cfg(feature = "bench-metrics")]
+        crate::metrics::record(|m| m.runs += 1);
         let partition = utils::partition(key, self.num_partitions);
         let key_hash = utils::hash(key);
 
@@ -724,6 +742,8 @@ impl ROTable for DiskTable {
 
         // Check each candidate group
         for group in &groups[start..end] {
+            #[cfg(feature = "bench-metrics")]
+            crate::metrics::record(|m| m.groups += 1);
             // Read and parse group data
             let entries = self.read_group(group).await?;
 

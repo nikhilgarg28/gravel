@@ -17,19 +17,35 @@ fn value(n: u64) -> Bytes {
     buf.into()
 }
 
-async fn measure(db: &Arc<ShardedDB>, keys: u64, per_client: u64, hit: bool) -> Result<Vec<u128>> {
+async fn measure(
+    db: &Arc<ShardedDB>,
+    keys: u64,
+    per_client: u64,
+    hit: bool,
+    width: u64,
+) -> Result<Vec<u128>> {
     let mut callers = tokio::task::JoinSet::new();
     for client in 0..32 {
         let db = db.clone();
         callers.spawn(async move {
             let mut times = Vec::with_capacity(per_client as usize);
             for i in 0..per_client {
-                let id = ((i * 32 + client) * 4051) % keys + if hit { 0 } else { keys };
-                let k = key(id);
-                let start = Instant::now();
-                let got = db.get(&k, 0).await?;
-                times.push(start.elapsed().as_nanos());
-                assert_eq!(got, hit.then(|| value(id)));
+                let base = (i * 32 + client) * width;
+                let id = |j: u64| ((base + j) * 4051) % keys + if hit { 0 } else { keys };
+                if width == 1 {
+                    let k = key(id(0));
+                    let start = Instant::now();
+                    let got = db.get(&k, 0).await?;
+                    times.push(start.elapsed().as_nanos());
+                    assert_eq!(got, hit.then(|| value(id(0))));
+                } else {
+                    let queries: Vec<_> = (0..width).map(|j| (key(id(j)), 0)).collect();
+                    let start = Instant::now();
+                    let got = db.get_many(&queries).await?;
+                    times.push(start.elapsed().as_nanos());
+                    assert_eq!(got.len(), queries.len());
+                    assert!(got.iter().all(Option::is_none));
+                }
             }
             Ok::<_, anyhow::Error>(times)
         });
@@ -58,19 +74,26 @@ async fn main() -> Result<()> {
         db.update(b).await?;
     }
     db.close().await?;
-    println!("workers,shards,callers,case,samples,p50_ns,p95_ns,p99_ns,ops_per_s");
+    println!("workers,shards,callers,case,samples,p50_ns,p95_ns,p99_ns,keys_per_s");
     for workers in [1, 4] {
         config.workers = workers;
         let db = Arc::new(ShardedDB::open(config.clone()).await?);
         eprintln!("{workers} workers using {:?}", db.io_backends());
-        for hit in [false, true] {
-            measure(&db, keys, 8, hit).await?;
+        for (hit, width) in [(false, 1), (true, 1), (false, 32)] {
+            measure(&db, keys, 8, hit, width).await?;
             let start = Instant::now();
-            let mut times = measure(&db, keys, if quick { 16 } else { 512 }, hit).await?;
-            let rate = times.len() as f64 / start.elapsed().as_secs_f64();
+            let mut times =
+                measure(&db, keys, if quick { 16 } else { 2048 / width }, hit, width).await?;
+            let rate = width as f64 * times.len() as f64 / start.elapsed().as_secs_f64();
             times.sort_unstable();
             let p = |pct: usize| times[(times.len() * pct).div_ceil(100) - 1];
-            let case = if hit { "hit" } else { "miss" };
+            let case = if hit {
+                "hit"
+            } else if width == 1 {
+                "miss"
+            } else {
+                "miss32"
+            };
             println!(
                 "{workers},{},32,{case},{},{},{},{},{rate:.0}",
                 config.shards,

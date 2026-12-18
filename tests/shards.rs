@@ -163,3 +163,66 @@ async fn explicit_io_backend_never_silently_falls_back() {
     assert!(err.to_string().contains("io_uring"), "{err:#}");
     eprintln!("verified strict rejection on this host: {err}");
 }
+
+#[tokio::test]
+async fn scatter_gather_preserves_misses_duplicates_and_order() {
+    let dir = TempDir::new().unwrap();
+    let db = ShardedDB::open(options(&dir)).await.unwrap();
+    assert!(db.get_many(&[]).await.unwrap().is_empty());
+    let mut points = vec![];
+    for n in 0..36 {
+        let key = Bytes::from(format!("row-{n}"));
+        db.update(put(key.clone(), n)).await.unwrap();
+        points.push((key.clone(), n + 1));
+        points.push((key, n));
+    }
+    db.flush().await.unwrap();
+    let mut b = WriteBatch::new();
+    b.delete(points[1].0.clone(), 0);
+    db.update(b).await.unwrap();
+    points.reverse();
+    points.extend_from_within(..);
+    points.extend_from_within(..);
+    let got = db.get_many(&points).await.unwrap();
+    assert_eq!(got.len(), points.len());
+    for ((k, o), actual) in points.iter().zip(got) {
+        assert_eq!(actual, db.get(k, *o).await.unwrap());
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sharded_process_exit_replays_wals_with_different_worker_count() {
+    const CHILD: &str = "GRAVEL_SHARD_RECOVERY";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut opts = ShardOptions::new(DBOptions::new(path.into(), 4, 4096, 4), 2);
+        opts.shards = 7;
+        opts.db.wal_fsync_interval_ms = None;
+        let db = ShardedDB::open(opts).await.unwrap();
+        for i in 0..32 {
+            db.update(put(format!("wal-{i}").into(), i)).await.unwrap();
+        }
+        std::process::exit(0);
+    }
+    let dir = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sharded_process_exit_replays_wals_with_different_worker_count",
+        ])
+        .env(CHILD, dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let db = ShardedDB::open(options(&dir)).await.unwrap();
+    for i in 0..32 {
+        assert_eq!(
+            db.get(&format!("wal-{i}").into(), i)
+                .await
+                .unwrap()
+                .unwrap(),
+            i.to_le_bytes().as_slice()
+        );
+    }
+    db.close().await.unwrap();
+}

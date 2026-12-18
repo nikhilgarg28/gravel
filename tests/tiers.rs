@@ -62,6 +62,19 @@ async fn check(db: &DB, n: u64) {
     }
 }
 
+async fn assert_bottom(db: &DB, position: usize) {
+    use gravel::ResidentIndex::{Full, Offsets};
+    let stats = db.run_stats().await;
+    assert!(stats.len() > position);
+    for (i, run) in stats.iter().enumerate() {
+        assert_eq!(
+            run.index,
+            if position == i { Offsets } else { Full },
+            "{stats:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn cascade_survives_reopen_and_preserves_partial_merge_markers() {
     let dir = TempDir::new().unwrap();
@@ -70,9 +83,11 @@ async fn cascade_survives_reopen_and_preserves_partial_merge_markers() {
         let db = DB::open(opts.clone()).await.unwrap();
         if n != 0 {
             check(&db, n - 1).await;
+            assert_bottom(&db, 0).await;
         }
         append(&db, n).await;
         check(&db, n).await;
+        assert_bottom(&db, 0).await;
         // One run per base-three digit unit after each cascade.
         let k = n + 1;
         assert_eq!(
@@ -83,6 +98,7 @@ async fn cascade_survives_reopen_and_preserves_partial_merge_markers() {
     let db = DB::open(opts).await.unwrap();
     db.compact().await.unwrap();
     assert_eq!(files(&dir).len(), 1);
+    assert_bottom(&db, 0).await;
     check(&db, 27).await;
 }
 
@@ -431,7 +447,7 @@ async fn planner_uses_an_eligible_suffix_when_first_window_is_too_large() {
         fan_in: 3,
         max_input_bytes: 1000,
     };
-    let db = DB::open(opts).await.unwrap();
+    let db = DB::open(opts.clone()).await.unwrap();
     for n in 0..4 {
         let mut b = WriteBatch::new();
         // Each row has a one-byte key and 19 bytes of framing.
@@ -452,7 +468,14 @@ async fn planner_uses_an_eligible_suffix_when_first_window_is_too_large() {
             .collect::<Vec<_>>(),
         vec![(0, Some(700)), (1, Some(600))]
     );
+    // A skipped older level-zero run must regain its fingerprints.
+    assert_bottom(&db, 1).await;
     assert_eq!(db.scan(&"a".into(), 0, 3, None).await.unwrap().len(), 4);
+    drop(db);
+    let db = DB::open(opts).await.unwrap();
+    assert_bottom(&db, 1).await;
+    assert_eq!(db.get(&"a".into(), 0).await.unwrap().unwrap().len(), 680);
+    assert_eq!(db.get(&"a".into(), 3).await.unwrap().unwrap().len(), 180);
 }
 
 #[tokio::test]
@@ -515,4 +538,96 @@ async fn old_filters_merge_with_new_counts_and_detect_corruption_beyond_first_ch
         format!("{error:#}").contains("index checksum mismatch"),
         "{error:#}"
     );
+}
+
+#[tokio::test]
+async fn fifo_and_reopen_move_offsets_without_rewriting_surviving_runs() {
+    use gravel::{CacheLimits, IndexResidency, ResidentIndex};
+    let dir = TempDir::new().unwrap();
+    let mut opts = config(&dir, 2);
+    opts.cache_limits = Some(CacheLimits {
+        max_runs: 3,
+        max_bytes: u64::MAX,
+    });
+    let db = DB::open(opts.clone()).await.unwrap();
+    for run in 0..6u64 {
+        let mut batch = WriteBatch::new();
+        for i in 0..300u64 {
+            batch.set(
+                i.to_string().into(),
+                run,
+                Bytes::from(format!("{run}-{i}")),
+                None,
+            );
+        }
+        db.update(batch).await.unwrap();
+        db.flush().await.unwrap();
+        assert_bottom(&db, 0).await;
+        for i in 0..300u64 {
+            let oldest = run.saturating_sub(2);
+            assert_eq!(
+                db.get(&i.to_string().into(), oldest).await.unwrap(),
+                Some(format!("{oldest}-{i}").into())
+            );
+        }
+    }
+    drop(db);
+    opts.cache_limits.as_mut().unwrap().max_runs = 2;
+    let db = DB::open(opts.clone()).await.unwrap();
+    assert_bottom(&db, 0).await;
+    let ids = files(&dir);
+    assert_eq!(ids.len(), 2);
+    drop(db);
+    opts.index_residency = IndexResidency::Offsets { min_level: 0 };
+    let db = DB::open(opts.clone()).await.unwrap();
+    assert!(
+        db.run_stats()
+            .await
+            .iter()
+            .all(|s| s.index == ResidentIndex::Offsets)
+    );
+    drop(db);
+    opts.index_residency = IndexResidency::default();
+    let db = DB::open(opts).await.unwrap();
+    assert_bottom(&db, 0).await;
+    assert_eq!(files(&dir), ids);
+    assert_eq!(db.get(&"77".into(), 3).await.unwrap(), None);
+    assert_eq!(db.get(&"77".into(), 4).await.unwrap(), Some("4-77".into()));
+}
+
+#[tokio::test]
+async fn failed_fingerprint_restore_preserves_the_pre_merge_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = config(&dir, 2);
+    opts.compaction = Compaction::Tiered {
+        fan_in: 2,
+        max_input_bytes: 128,
+    };
+    let db = DB::open(opts.clone()).await.unwrap();
+    // The first run is too large to merge. A later promotion will need to
+    // restore its fingerprints before publishing the new run list.
+    let mut large = WriteBatch::new();
+    large.set("a".into(), 0, Bytes::from(vec![1; 200]), None);
+    db.update(large).await.unwrap();
+    db.flush().await.unwrap();
+    let path = dir.path().join("1.index.grvl");
+    let bytes = std::fs::read(&path).unwrap();
+    for ordinal in 1..=2 {
+        let mut b = WriteBatch::new();
+        b.set("a".into(), ordinal, "v".into(), None);
+        db.update(b).await.unwrap();
+        if ordinal == 1 {
+            db.flush().await.unwrap();
+            std::fs::write(&path, b"short").unwrap();
+        } else {
+            assert!(db.flush().await.is_err());
+        }
+    }
+    assert_eq!(db.run_stats().await.len(), 3);
+    assert_bottom(&db, 0).await;
+    drop(db);
+    std::fs::write(path, bytes).unwrap();
+    let db = DB::open(opts).await.unwrap();
+    assert_bottom(&db, 1).await;
+    assert_eq!(db.scan(&"a".into(), 0, 2, None).await.unwrap().len(), 3);
 }

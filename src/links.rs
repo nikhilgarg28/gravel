@@ -129,6 +129,43 @@ impl Runs {
         self.0.iter().flat_map(|b| b.tables.iter())
     }
 
+    // Publication order, independent of file IDs, breaks ties at the
+    // deepest level. Oversize runs can make levels non-monotone.
+    fn bottommost(&self) -> Option<(usize, u8)> {
+        self.tables()
+            .enumerate()
+            .map(|(i, t)| (i, t.level))
+            .min_by_key(|&(i, level)| (std::cmp::Reverse(level), i))
+    }
+
+    /// Decode a newly promoted run directly into the right representation.
+    pub(crate) fn promotion_is_bottom(&self, start: usize, level: u8) -> bool {
+        self.bottommost()
+            .is_none_or(|(i, deepest)| level > deepest || (level == deepest && start < i))
+    }
+
+    /// Adjust surviving runs before publication. The common case needs
+    /// no file I/O or cloning. Existing snapshots retain their old roles.
+    pub(crate) async fn reconcile(&mut self, options: &crate::DBOptions) -> anyhow::Result<()> {
+        if options.index_residency != crate::IndexResidency::Bottommost {
+            return Ok(());
+        }
+        let Some((bottom, _)) = self.bottommost() else {
+            return Ok(());
+        };
+        let mut base = 0;
+        for band in &mut self.0 {
+            for lane in 0..band.tables.len() {
+                let table = &band.tables[lane];
+                if let Some(updated) = table.change_role(base + lane == bottom, options).await? {
+                    Arc::make_mut(band).tables[lane] = Arc::new(updated);
+                }
+            }
+            base += band.tables.len();
+        }
+        Ok(())
+    }
+
     pub(crate) fn push(&mut self, mut table: DiskTable) {
         let filter = std::mem::take(&mut table.filter);
         self.append(Arc::new(table), filter.into_iter());

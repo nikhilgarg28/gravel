@@ -26,3 +26,23 @@ pub use io_backend::IoBackend;
 pub use options::{CacheLimits, Compaction, DBOptions, IndexResidency};
 pub use sharded::{ShardOptions, ShardedDB};
 pub use table::{ROTable, Table, TableId, Value, WriteBatch};
+
+/// Actual fingerprint storage of a published run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResidentIndex {
+    Full,
+    Offsets,
+    Paged,
+}
+
+/// Snapshot of one immutable run. File IDs identify physical files only.
+#[derive(Clone, Copy, Debug)]
+pub struct RunStats {
+    pub id: u64,
+    pub level: u8,
+    pub file_bytes: u64,
+    /// Heap capacity for group locating and fingerprint data, excluding
+    /// Elias–Fano structures, Bloom filters and page cache.
+    pub group_bytes: usize,
+    pub index: ResidentIndex,
+}

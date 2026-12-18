@@ -9,6 +9,7 @@ type Key = (u64, Bytes, u64);
 struct Input<'a> {
     table: &'a DiskTable,
     group: usize,
+    scratch: Scratch,
     rows: VecDeque<(Key, Value)>,
 }
 
@@ -29,6 +30,7 @@ impl<'a> Merge<'a> {
             merge.inputs.push(Input {
                 table,
                 group: 0,
+                scratch: Scratch::default(),
                 rows: VecDeque::new(),
             });
             merge.advance(i).await?;
@@ -39,12 +41,18 @@ impl<'a> Merge<'a> {
     async fn advance(&mut self, i: usize) -> anyhow::Result<()> {
         let src = &mut self.inputs[i];
         if src.rows.is_empty() {
-            let Some(group) = src.table.l1_groups[self.partition].get(src.group) else {
+            let count = src.table.l0_efs[self.partition].len();
+            if src.group == count {
                 return Ok(());
-            };
+            }
+            let group = src
+                .table
+                .l1_groups
+                .group(self.partition, src.group, count, &mut src.scratch)
+                .await?;
             let (rows, _) = src
                 .table
-                .read_selected(group, 0, |key, ord| {
+                .read_selected(&group, 0, |key, ord| {
                     Some((utils::hash(key), Bytes::copy_from_slice(key), ord))
                 })
                 .await?;

@@ -23,7 +23,7 @@ pub struct DiskTable {
     key_count: u64,
     id: TableId,
     num_partitions: u64,
-    l0_efs: Vec<EF>,
+    l0_efs: Arc<[EF]>,
     l1_groups: Index,
     data_file: Arc<std::fs::File>,
     data_len: u64,
@@ -49,7 +49,13 @@ impl DiskTable {
     }
 
     pub async fn open(id: TableId, dir: PathBuf) -> anyhow::Result<Self> {
-        Self::open_with_index(id, dir, crate::IndexResidency::default(), false).await
+        Self::open_with_index(
+            id,
+            dir,
+            crate::IndexResidency::Offsets { min_level: 0 },
+            false,
+        )
+        .await
     }
 
     pub(crate) fn stats(&self) -> crate::RunStats {
@@ -63,17 +69,79 @@ impl DiskTable {
         }
     }
 
+    pub(crate) async fn recover(
+        id: TableId,
+        options: &crate::DBOptions,
+        deepest_seen: Option<u8>,
+    ) -> anyhow::Result<Self> {
+        use crate::IndexResidency;
+        let policy = match (options.index_residency, deepest_seen) {
+            (IndexResidency::Bottommost, None) => IndexResidency::Offsets { min_level: 0 },
+            (IndexResidency::Bottommost, Some(u8::MAX)) => IndexResidency::Full,
+            (IndexResidency::Bottommost, Some(level)) => IndexResidency::Offsets {
+                min_level: level + 1,
+            },
+            (policy, _) => policy,
+        };
+        Self::open_with_index(id, options.data_dir.clone(), policy, options.link_runs).await
+    }
+
     pub(crate) async fn open_for_db(
         id: TableId,
         options: &crate::DBOptions,
+        bottom: bool,
     ) -> anyhow::Result<Self> {
-        Self::open_with_index(
-            id,
-            options.data_dir.clone(),
-            options.index_residency,
-            options.link_runs,
-        )
-        .await
+        use crate::IndexResidency;
+        let policy = match options.index_residency {
+            IndexResidency::Bottommost if bottom => IndexResidency::Offsets { min_level: 0 },
+            IndexResidency::Bottommost => IndexResidency::Full,
+            policy => policy,
+        };
+        Self::open_with_index(id, options.data_dir.clone(), policy, options.link_runs).await
+    }
+
+    /// Build a replacement for a changed role without touching the
+    /// index held by readers of the previous snapshot. The band's Bloom
+    /// words already belong to the run and need no replacement.
+    pub(crate) async fn change_role(
+        &self,
+        bottom: bool,
+        options: &crate::DBOptions,
+    ) -> anyhow::Result<Option<Self>> {
+        match (&self.l1_groups, bottom) {
+            (Index::Full(_), true) => {
+                let Some(l1_groups) = self.l1_groups.to_offsets(self.data_len) else {
+                    return Ok(None); // Non-dense legacy groups need their counts.
+                };
+                Ok(Some(Self {
+                    incarnation: self.incarnation,
+                    file_bytes: self.file_bytes,
+                    level: self.level,
+                    row_bytes: self.row_bytes,
+                    filter: Vec::new(),
+                    key_count: self.key_count,
+                    id: self.id,
+                    num_partitions: self.num_partitions,
+                    l0_efs: self.l0_efs.clone(),
+                    l1_groups,
+                    data_file: self.data_file.clone(),
+                    data_len: self.data_len,
+                }))
+            }
+            (Index::Offsets(_), false) => {
+                // A previously skipped run can be overtaken by a deeper
+                // promotion. Recover its fingerprints from the checked file.
+                let table = Self::open_with_index(
+                    self.id,
+                    options.data_dir.clone(),
+                    crate::IndexResidency::Full,
+                    false,
+                )
+                .await?;
+                Ok(Some(table))
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn open_with_index(
@@ -91,7 +159,7 @@ impl DiskTable {
                 m.groups += table.l0_efs.iter().map(EF::len).sum::<usize>();
             });
             crate::metrics::record(|m| {
-                m.index_bytes += table.l0_efs.capacity() * size_of::<EF>()
+                m.index_bytes += table.l0_efs.len() * size_of::<EF>()
                     + table.l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
                     + table.l1_groups.heap_bytes();
             });
@@ -249,7 +317,7 @@ impl DiskTable {
             key_count,
             id,
             num_partitions,
-            l0_efs,
+            l0_efs: l0_efs.into(),
             l1_groups,
             data_file,
             data_len,

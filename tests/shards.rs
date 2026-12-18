@@ -293,6 +293,7 @@ async fn cached_slices_survive_rewrites_without_shadowing_newer_values() {
 async fn tiered_shard_stats_and_decoded_cache_follow_rewrites() {
     use gravel::{Compaction, IndexResidency, ResidentIndex};
     for policy in [
+        IndexResidency::Bottommost,
         IndexResidency::Paged { min_level: 1 },
         IndexResidency::Offsets { min_level: 1 },
     ] {
@@ -345,10 +346,7 @@ async fn default_layout_keeps_runs_local_to_active_shards() {
     let dir = TempDir::new().unwrap();
     let mut opts = ShardOptions::new(DBOptions::new(dir.path().into(), 4, 4096, 4), 2);
     assert_eq!(opts.shards, 256);
-    assert_eq!(
-        opts.db.index_residency,
-        IndexResidency::Offsets { min_level: 0 }
-    );
+    assert_eq!(opts.db.index_residency, IndexResidency::Bottommost);
     let db = ShardedDB::open(opts.clone()).await.unwrap();
     // Two shards owned by the same worker still publish independently.
     let mut keys = vec![];
@@ -379,9 +377,20 @@ async fn default_layout_keeps_runs_local_to_active_shards() {
             assert!(path.join(format!("{}.{suffix}.grvl", runs[0].id)).is_file());
         }
     }
+    // A second run in shard zero must not affect its sibling.
+    db.update(put(keys[0].1.clone(), 2)).await.unwrap();
+    db.flush().await.unwrap();
+    let runs = db.run_stats(0).await.unwrap();
+    assert_eq!(runs[0].index, ResidentIndex::Offsets);
+    assert_eq!(runs[1].index, ResidentIndex::Full);
+    assert_eq!(
+        db.run_stats(254).await.unwrap()[0].index,
+        ResidentIndex::Offsets
+    );
     db.close().await.unwrap();
     opts.workers = 3;
     let db = ShardedDB::open(opts).await.unwrap();
+    assert_eq!(db.run_stats(0).await.unwrap()[1].index, ResidentIndex::Full);
     for (shard, key) in keys {
         assert_eq!(
             db.run_stats(shard).await.unwrap()[0].index,

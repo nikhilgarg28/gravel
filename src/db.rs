@@ -121,14 +121,19 @@ impl DB {
         let mut pending = VecDeque::new();
         let recovered = ManifestData::load(&options).await?;
         let (mut manifest, wal, wal_bytes, active) = if let Some(manifest) = recovered {
+            // Read oldest first. A record-high level can be the bottom
+            // even after skipped files. Decode those candidates directly
+            // as offsets, then restore displaced ones after FIFO trimming.
+            let mut deepest = None;
             for &id in &manifest.table_ids {
-                let table = DiskTable::open_for_db(id, &options)
+                let table = DiskTable::recover(id, &options, deepest)
                     .await
                     .with_context(|| format!("opening table {id}"))?;
                 ensure!(
                     table.partitions() == options.num_partitions,
                     "table partition count mismatch"
                 );
+                deepest = Some(table.level.max(deepest.unwrap_or(0)));
                 runs.push(table);
             }
             let mut crc = manifest.cumulative_crc32;
@@ -186,6 +191,7 @@ impl DB {
             (manifest, wal, 0, Memtable::new(id, options.num_partitions))
         };
         let retired = runs.trim(options.cache_limits);
+        runs.reconcile(&options).await?;
         if retired != 0 {
             manifest.table_ids.drain(..retired);
             manifest.publish().await?;
@@ -463,12 +469,14 @@ impl Inner {
             writer.manifest.next_table_id = id.checked_add(1).context("table ID exhausted")?;
             TableId::from_u64(id)
         };
-        let inputs = current
+        let inputs: Vec<_> = current
             .tables()
             .skip(span.start)
             .take(span.len())
             .cloned()
             .collect();
+        let bottom_index =
+            current.promotion_is_bottom(span.start, inputs[0].level.saturating_add(1));
         let empty = Memtable::new(id, options.num_partitions);
         let dir = &options.data_dir;
         DiskTable::build_from(
@@ -481,8 +489,9 @@ impl Inner {
             },
         )
         .await?;
-        let table = DiskTable::open_for_db(id, &options).await?;
-        let replacement = current.replace(span.clone(), table);
+        let table = DiskTable::open_for_db(id, &options, bottom_index).await?;
+        let mut replacement = current.replace(span.clone(), table);
+        replacement.reconcile(&options).await?;
         let retired = {
             let mut writer = self.writer.lock().await;
             writer.check()?;
@@ -562,7 +571,8 @@ impl Inner {
                 } else {
                     DiskTable::build(dir.clone(), id, &sealed).await?;
                 }
-                DiskTable::open_for_db(id, &options).await
+                DiskTable::open_for_db(id, &options, rewrite || current.tables().next().is_none())
+                    .await
             }
             .await;
             // Only the builder mutates immutable runs. Assemble the next
@@ -580,6 +590,12 @@ impl Inner {
             };
             runs.push(disk);
             let evicted = runs.trim(options.cache_limits);
+            // Appending level zero cannot displace a surviving bottom.
+            if evicted != 0 {
+                if let Err(err) = runs.reconcile(&options).await {
+                    return self.writer.lock().await.record(Err(err));
+                }
+            }
             let mut writer = self.writer.lock().await;
             writer.check()?;
             // Writes may have rotated more WALs during the build. Start from

@@ -138,6 +138,30 @@ impl Index {
         Ok((index, rows))
     }
 
+    /// FIFO retirement can expose a previously full run. Copy offsets
+    /// from its resident groups instead of reading its index again.
+    pub fn to_offsets(&self, mut end: u64) -> Option<Self> {
+        let Self::Full(parts) = self else { return None };
+        let mut result = Vec::with_capacity(parts.len());
+        for groups in parts.iter().rev() {
+            if let Some((_, interior)) = groups.split_last() {
+                if interior.iter().any(|g| g.num_entries != 28) {
+                    return None;
+                }
+            }
+            result.push(Offsets {
+                positions: groups.iter().map(|g| g.l2_offset).collect(),
+                end,
+                last_count: groups.last().map_or(0, |g| g.num_entries),
+            });
+            if let Some(first) = groups.first() {
+                end = first.l2_offset.into();
+            }
+        }
+        result.reverse();
+        Some(Self::Offsets(result))
+    }
+
     pub fn mode(&self) -> crate::ResidentIndex {
         match self {
             Self::Full(_) => crate::ResidentIndex::Full,

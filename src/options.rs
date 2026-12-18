@@ -21,19 +21,21 @@ impl Default for Compaction {
     }
 }
 
-/// Which fingerprint groups to retain in the heap. Level zero covers
-/// every run. Positive thresholds keep newly flushed runs fully indexed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which fingerprint groups remain in the heap, selected per shard.
+/// Explicit thresholds include all runs at or above the named level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IndexResidency {
+    /// Only the oldest run at the deepest level uses offsets. All others
+    /// retain fingerprints. Evaluated on open and at each publication.
+    #[default]
+    Bottommost,
     Full,
-    Offsets { min_level: u8 },
-    Paged { min_level: u8 },
-}
-
-impl Default for IndexResidency {
-    fn default() -> Self {
-        Self::Offsets { min_level: 0 }
-    }
+    Offsets {
+        min_level: u8,
+    },
+    Paged {
+        min_level: u8,
+    },
 }
 
 /// Destructive FIFO eviction for disposable caches only. Limits apply to

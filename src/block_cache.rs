@@ -12,24 +12,31 @@ pub(crate) fn incarnation() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Row positions are recorded while validating a cache fill. Only resident
+/// groups pay for this directory. There is no change to the persisted index.
+pub(crate) struct Block {
+    pub data: Bytes,
+    pub starts: [u32; 28],
+}
+
 #[derive(Default)]
 struct Cache {
     capacity: usize,
     used: usize,
-    entries: HashMap<Key, Bytes>,
+    entries: HashMap<Key, Block>,
     order: VecDeque<Key>,
 }
 
 impl Cache {
-    fn insert(&mut self, key: Key, block: Bytes) {
-        if block.len() > self.capacity || self.entries.contains_key(&key) {
+    fn insert(&mut self, key: Key, block: Block) {
+        if block.data.len() > self.capacity || self.entries.contains_key(&key) {
             return;
         }
-        while self.capacity - self.used < block.len() {
+        while self.capacity - self.used < block.data.len() {
             let oldest = self.order.pop_front().unwrap();
-            self.used -= self.entries.remove(&oldest).unwrap().len();
+            self.used -= self.entries.remove(&oldest).unwrap().data.len();
         }
-        self.used += block.len();
+        self.used += block.data.len();
         self.order.push_back(key);
         self.entries.insert(key, block);
     }
@@ -48,20 +55,28 @@ pub(crate) fn configure(capacity: usize) {
     });
 }
 
-pub(crate) fn lookup(key: Key) -> (usize, Option<Bytes>) {
+pub(crate) fn lookup<T>(key: Key, read: impl FnOnce(&Block) -> T) -> (usize, Option<T>) {
     CACHE.with(|c| {
         let cache = c.borrow();
-        (cache.capacity, cache.entries.get(&key).cloned())
+        (cache.capacity, cache.entries.get(&key).map(read))
     })
 }
 
-pub(crate) fn insert(key: Key, block: Bytes) {
+pub(crate) fn insert(key: Key, block: Block) {
     CACHE.with(|c| c.borrow_mut().insert(key, block));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl From<&'static str> for Block {
+        fn from(s: &'static str) -> Self {
+            Self {
+                data: Bytes::from_static(s.as_bytes()),
+                starts: [0; 28],
+            }
+        }
+    }
     #[test]
     fn duplicates_and_oversized_blocks_do_not_evict_and_slices_survive_eviction() {
         let mut c = Cache {
@@ -69,7 +84,7 @@ mod tests {
             ..Cache::default()
         };
         c.insert((1, 0), "one".into());
-        let first = c.entries[&(1, 0)].slice(0..2);
+        let first = c.entries[&(1, 0)].data.slice(0..2);
         c.insert((2, 0), "two".into());
         c.insert((1, 0), "one".into());
         c.insert((3, 0), "oversized".into());

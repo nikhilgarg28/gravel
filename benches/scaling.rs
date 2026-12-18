@@ -108,6 +108,13 @@ async fn phase(
     width: usize,
     n: usize,
 ) -> Result<()> {
+    // Repeat the high-throughput cases long enough to span many scheduling
+    // quanta. Keep the same setup, warmup and correctness checks.
+    let sustained = std::env::args().any(|arg| arg == "--sustained");
+    if sustained && width != 256 {
+        return Ok(());
+    }
+    let n = if sustained { 4 * 1024 * 1024 } else { n };
     let aligned = case.ends_with("aligned");
     let queries: Vec<_> = (0..KEYS)
         .map(|j| {

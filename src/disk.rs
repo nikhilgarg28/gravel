@@ -1,3 +1,4 @@
+use crate::block_cache::Block;
 use crate::ef::EliasFanoU128 as EF;
 use crate::error::GravelResult;
 use crate::memtable::Memtable;
@@ -397,6 +398,12 @@ impl Group {
     // keeps the result identical to a scalar comparison of the occupied slots.
     #[inline]
     fn contains<const MASK: u16>(&self, needle: u16) -> bool {
+        self.matching_lanes::<MASK>(needle) != 0
+    }
+
+    // Two bits per occupied lane. Keep the low bit for iteration.
+    #[inline]
+    fn matching_lanes<const MASK: u16>(&self, needle: u16) -> u64 {
         #[cfg(target_arch = "x86_64")]
         {
             use std::arch::x86_64::*;
@@ -413,10 +420,15 @@ impl Group {
                 compare(0) | (compare(8) << 16) | (compare(16) << 32) | (compare(20) << 40)
             };
             // Two bits per lane. A real zero fingerprint must never match padding.
-            matches & ((1u64 << (2 * self.num_entries)) - 1) != 0
+            matches & ((1u64 << (2 * self.num_entries)) - 1) & 0x5555_5555_5555_5555
         }
         #[cfg(not(target_arch = "x86_64"))]
-        self.contains_scalar::<MASK>(needle)
+        self.fps[..self.num_entries as usize]
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, fp)| {
+                bits | (u64::from(fp & MASK == needle & MASK) << (2 * i))
+            })
     }
 
     #[inline]
@@ -433,7 +445,7 @@ impl Group {
             || (min..=max).any(|o| self.contains::<0xffff>(utils::fingerprint(key_hash, o)))
     }
 
-    #[cfg(any(test, not(target_arch = "x86_64")))]
+    #[cfg(test)]
     fn contains_scalar<const MASK: u16>(&self, needle: u16) -> bool {
         self.fps[..usize::from(self.num_entries)]
             .iter()
@@ -594,13 +606,33 @@ impl DiskTable {
         max: u64,
     ) -> anyhow::Result<Vec<(u64, Value)>> {
         let cache_key = (self.incarnation, group.l2_offset);
-        let (capacity, hit) = crate::block_cache::lookup(cache_key);
+        let (capacity, hit) = crate::block_cache::lookup(cache_key, |block| {
+            parse_rows(
+                &block.data,
+                Some(&block.data),
+                None,
+                group.num_entries as usize,
+                |k, o| (k == key.as_ref() && (min..=max).contains(&o)).then_some(o),
+            )
+        });
+        if let Some(rows) = hit {
+            return rows;
+        }
+        self.load_group(group, key, min, max, capacity).await
+    }
+
+    async fn load_group(
+        &self,
+        group: &Group,
+        key: &Bytes,
+        min: u64,
+        max: u64,
+        capacity: usize,
+    ) -> anyhow::Result<Vec<(u64, Value)>> {
+        let cache_key = (self.incarnation, group.l2_offset);
         let key = key.clone();
         let select =
             move |k: &[u8], o| (k == key.as_ref() && (min..=max).contains(&o)).then_some(o);
-        if let Some(block) = hit {
-            return parse_rows(&block, Some(&block), group.num_entries as usize, select);
-        }
         let (rows, block) = self.read_selected(group, capacity, select).await?;
         if let Some(block) = block {
             crate::block_cache::insert(cache_key, block);
@@ -613,7 +645,7 @@ impl DiskTable {
         group: &Group,
         capacity: usize,
         select: impl Fn(&[u8], u64) -> Option<T> + Send + 'static,
-    ) -> anyhow::Result<(Vec<(T, Value)>, Option<Bytes>)> {
+    ) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.reads += 1);
         let file = self.data_file.clone();
@@ -694,18 +726,19 @@ fn decode<T>(
     count: usize,
     capacity: usize,
     select: impl Fn(&[u8], u64) -> Option<T>,
-) -> anyhow::Result<(Vec<(T, Value)>, Option<Bytes>)> {
+) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
     OUTPUT.with(|cell| {
         let mut buffer = cell.borrow_mut();
         unpack(frame, &mut buffer)?;
-        if capacity != 0 && buffer.len() <= capacity {
+        if capacity != 0 && buffer.len() <= capacity.min(u32::MAX as usize) {
             // Transfer the allocation to Bytes. Shrink the backing allocation
             // to the charged payload length before retaining it.
             let data = Bytes::from(std::mem::take(&mut *buffer).into_boxed_slice());
-            let rows = parse_rows(&data, Some(&data), count, select)?;
-            Ok((rows, Some(data)))
+            let mut starts = [0; 28];
+            let rows = parse_rows(&data, Some(&data), Some(&mut starts), count, select)?;
+            Ok((rows, Some(Block { data, starts })))
         } else {
-            let rows = parse_rows(&buffer, None, count, select);
+            let rows = parse_rows(&buffer, None, None, count, select);
             if buffer.capacity() > REUSE_LIMIT {
                 *buffer = Vec::new();
             }
@@ -719,43 +752,78 @@ fn decode<T>(
 fn parse_rows<T>(
     mut data: &[u8],
     backing: Option<&Bytes>,
+    mut starts: Option<&mut [u32; 28]>,
     count: usize,
     select: impl Fn(&[u8], u64) -> Option<T>,
 ) -> anyhow::Result<Vec<(T, Value)>> {
     let mut rows = Vec::new();
-    for _ in 0..count {
-        let key_len = u16::from_le_bytes(
-            data.split_off(..2)
-                .context("short key length")?
-                .try_into()?,
-        ) as usize;
-        let row_key = data.split_off(..key_len).context("short key")?;
-        let fields = data.split_off(..17).context("short record")?;
-        let ordinal = u64::from_le_bytes(fields[..8].try_into()?);
-        let expiry = u32::from_le_bytes(fields[8..12].try_into()?);
-        let size = u32::from_le_bytes(fields[13..17].try_into()?) as usize;
-        ensure!(
-            fields[12] == 1 || (fields[12] == 0 && expiry == 0 && size == 0),
-            "bad row kind"
-        );
-        let bytes = data.split_off(..size).context("short value")?;
-        if let Some(selected) = select(row_key, ordinal) {
-            let value = if fields[12] == 0 {
-                Value::Tombstone
-            } else {
-                Value::Data {
-                    bytes: backing.map_or_else(
-                        || Bytes::copy_from_slice(bytes),
-                        |block| block.slice_ref(bytes),
-                    ),
-                    expiry: std::num::NonZeroU32::new(expiry),
-                }
-            };
-            rows.push((selected, value));
+    let len = data.len();
+    for i in 0..count {
+        if let Some(offsets) = starts.as_mut() {
+            offsets[i] = (len - data.len()).try_into()?;
+        }
+        if let Some(row) = parse_one(&mut data, backing, &select)? {
+            rows.push(row);
         }
     }
     ensure!(data.is_empty(), "extra group data");
     Ok(rows)
+}
+
+fn parse_one<T>(
+    data: &mut &[u8],
+    backing: Option<&Bytes>,
+    select: impl FnOnce(&[u8], u64) -> Option<T>,
+) -> anyhow::Result<Option<(T, Value)>> {
+    let key_len = u16::from_le_bytes(
+        data.split_off(..2)
+            .context("short key length")?
+            .try_into()?,
+    ) as usize;
+    let row_key = data.split_off(..key_len).context("short key")?;
+    let fields = data.split_off(..17).context("short record")?;
+    let ordinal = u64::from_le_bytes(fields[..8].try_into()?);
+    let expiry = u32::from_le_bytes(fields[8..12].try_into()?);
+    let size = u32::from_le_bytes(fields[13..17].try_into()?) as usize;
+    ensure!(
+        fields[12] == 1 || (fields[12] == 0 && expiry == 0 && size == 0),
+        "bad row kind"
+    );
+    let bytes = data.split_off(..size).context("short value")?;
+    if let Some(selected) = select(row_key, ordinal) {
+        let value = if fields[12] == 0 {
+            Value::Tombstone
+        } else {
+            Value::Data {
+                bytes: backing.map_or_else(
+                    || Bytes::copy_from_slice(bytes),
+                    |block| block.slice_ref(bytes),
+                ),
+                expiry: std::num::NonZeroU32::new(expiry),
+            }
+        };
+        Ok(Some((selected, value)))
+    } else {
+        Ok(None)
+    }
+}
+
+impl Block {
+    fn point(&self, mut lanes: u64, key: &[u8], ordinal: u64) -> anyhow::Result<Option<Value>> {
+        // Fingerprints can collide. Check every matching lane against the
+        // complete key and ordinal using the same parser as the cache fill.
+        while lanes != 0 {
+            let i = lanes.trailing_zeros() as usize / 2;
+            lanes &= lanes - 1;
+            let mut row = &self.data[self.starts[i] as usize..];
+            if let Some(((), value)) = parse_one(&mut row, Some(&self.data), |k, o| {
+                (key == k && o == ordinal).then_some(())
+            })? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -822,11 +890,24 @@ impl DiskTable {
         for group in &groups[start..end] {
             #[cfg(feature = "bench-metrics")]
             crate::metrics::record(|m| m.groups += 1);
-            if group.contains::<0xffff>(fp) {
-                if let Some((_, value)) = self.read_group(group, key, ordinal, ordinal).await?.pop()
-                {
-                    return Ok(Some(value));
-                }
+            let lanes = group.matching_lanes::<0xffff>(fp);
+            if lanes == 0 {
+                continue;
+            }
+            let (capacity, hit) =
+                crate::block_cache::lookup((self.incarnation, group.l2_offset), |block| {
+                    block.point(lanes, key, ordinal)
+                });
+            let value = if let Some(row) = hit {
+                row?
+            } else {
+                self.load_group(group, key, ordinal, ordinal, capacity)
+                    .await?
+                    .pop()
+                    .map(|(_, v)| v)
+            };
+            if value.is_some() {
+                return Ok(value);
             }
         }
 
@@ -950,9 +1031,48 @@ mod tests {
             for slot in 0..n as usize {
                 let old = group.fps[slot];
                 group.fps[slot] = 0;
+                assert_eq!(group.matching_lanes::<0xffff>(0), 1u64 << (slot * 2));
                 assert!(group.contains::<0xffff>(0));
                 assert!(group.contains::<0xff00>(0x00ff));
                 group.fps[slot] = old;
+            }
+        }
+    }
+
+    #[test]
+    fn cached_lanes_check_colliding_keys_ordinals_and_tombstones() {
+        let group = Group {
+            num_entries: 28,
+            l2_offset: 0,
+            frame_bytes: [0; 3],
+            fps: [17; 28],
+        };
+        let lanes = group.matching_lanes::<0xffff>(17);
+        let mut data = Vec::new();
+        for i in 0..28u64 {
+            data.extend_from_slice(&1u16.to_le_bytes());
+            data.push(if i == 0 { b'x' } else { b'y' });
+            data.extend_from_slice(&i.to_le_bytes());
+            data.extend_from_slice(&0u32.to_le_bytes());
+            let live = i != 20;
+            data.push(live as u8);
+            data.extend_from_slice(&u32::from(live).to_le_bytes());
+            if live {
+                data.push(i as u8);
+            }
+        }
+        let data = Bytes::from(data);
+        let mut starts = [0; 28];
+        parse_rows(&data, Some(&data), Some(&mut starts), 28, |_, _| None::<()>).unwrap();
+        let block = Block { data, starts };
+        assert!(block.point(lanes, b"y", 0).unwrap().is_none());
+        assert!(block.point(lanes, b"x", 27).unwrap().is_none());
+        for i in 1..28 {
+            let value = block.point(lanes, b"y", i).unwrap().unwrap();
+            if i == 20 {
+                assert!(matches!(value, Value::Tombstone));
+            } else {
+                assert_eq!(value.into_data().unwrap().as_ref(), &[i as u8]);
             }
         }
     }

@@ -108,7 +108,16 @@ async fn retroactive_tiering_preserves_newer_files_and_cleans_orphans() {
             std::fs::write(dir.path().join(format!("{n}.{ext}.grvl")), b"orphan").unwrap();
         }
     }
+    let unfinished = dir
+        .path()
+        .join("tmp")
+        .join(format!("{}.data.grvl", uuid::Uuid::new_v4()));
+    let unrelated = dir.path().join("tmp/other.data.grvl");
+    std::fs::write(&unfinished, b"partial").unwrap();
+    std::fs::write(&unrelated, b"keep").unwrap();
     let db = DB::open(opts).await.unwrap();
+    assert!(!unfinished.exists());
+    assert!(unrelated.exists());
     assert_eq!(files(&dir), vec![7, 9, 10]);
     check(&db, 6).await;
     append(&db, 7).await;
@@ -302,4 +311,145 @@ async fn threshold_rotation_alone_promotes_and_reopens() {
     let db = DB::open(opts).await.unwrap();
     assert_eq!(db.run_stats().await.len(), 1);
     assert_eq!(db.scan(&"auto".into(), 0, 1, None).await.unwrap().len(), 2);
+}
+
+// Exercise mixed ordinal writes over multiple generations. Use a repeatable
+// integer generator so any failure can be replayed without a random seed.
+#[tokio::test]
+async fn mixed_history_matches_reference_across_policy_changes() {
+    use gravel::IndexResidency;
+    use std::collections::BTreeMap;
+    let dir = TempDir::new().unwrap();
+    let mut opts = config(&dir, 3);
+    let mut state = 0x1460_93f0_4128_a4a1u64;
+    let mut expected = vec![BTreeMap::<u64, Bytes>::new(); 8];
+    for pass in 0..4 {
+        opts.index_residency = match pass {
+            0 => IndexResidency::Full,
+            1 => IndexResidency::Paged { min_level: 1 },
+            2 => IndexResidency::Offsets { min_level: 0 },
+            _ => IndexResidency::Paged { min_level: 0 },
+        };
+        opts.link_runs = pass % 2 == 0;
+        let db = DB::open(opts.clone()).await.unwrap();
+        for _ in 0..9 {
+            let mut batch = WriteBatch::new();
+            for _ in 0..85 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let k = (state >> 36) as usize % 8;
+                let key = Bytes::from(k.to_string());
+                let ordinal = (state >> 16) % 43;
+                let value = Bytes::copy_from_slice(&state.to_le_bytes());
+                match state >> 62 {
+                    0 => {
+                        batch.delete(key, ordinal);
+                        expected[k].remove(&ordinal);
+                    }
+                    1 => {
+                        batch.set(key, ordinal, value, Some(0));
+                        expected[k].remove(&ordinal);
+                    }
+                    _ => {
+                        batch.set(key, ordinal, value.clone(), None);
+                        expected[k].insert(ordinal, value);
+                    }
+                }
+            }
+            db.update(batch).await.unwrap();
+            db.flush().await.unwrap();
+            for (k, rows) in expected.iter().enumerate() {
+                let key = Bytes::from(k.to_string());
+                let ordinal = (state >> 32) % 43;
+                assert_eq!(
+                    db.get(&key, ordinal).await.unwrap(),
+                    rows.get(&ordinal).cloned()
+                );
+                let want: Vec<_> = rows
+                    .range(2..=40)
+                    .take(13)
+                    .map(|(o, v)| (*o, v.clone()))
+                    .collect();
+                assert_eq!(db.scan(&key, 2, 40, Some(13)).await.unwrap(), want);
+            }
+        }
+    }
+    let db = DB::open(opts).await.unwrap();
+    db.compact().await.unwrap();
+    for (k, rows) in expected.into_iter().enumerate() {
+        assert_eq!(
+            db.scan(&k.to_string().into(), 0, u64::MAX, None)
+                .await
+                .unwrap(),
+            rows.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn exit_after_partial_merge_replays_newer_wal() {
+    const CHILD: &str = "GRAVEL_TIER_CRASH";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let mut opts = DBOptions::new(path.into(), 4, 1 << 20, 2);
+        opts.wal_fsync_interval_ms = None;
+        opts.compaction = Compaction::Tiered {
+            fan_in: 2,
+            max_input_bytes: 1 << 20,
+        };
+        let db = DB::open(opts).await.unwrap();
+        for i in 0..6 {
+            append(&db, i).await;
+        }
+        let mut latest = WriteBatch::new();
+        latest.set("latest".into(), 0, "unflushed".into(), None);
+        db.update(latest).await.unwrap();
+        std::process::exit(0);
+    }
+    let dir = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "exit_after_partial_merge_replays_newer_wal"])
+        .env(CHILD, dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut opts = config(&dir, 2);
+    opts.num_partitions = 2;
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(
+        db.get(&"latest".into(), 0).await.unwrap(),
+        Some("unflushed".into())
+    );
+    assert_eq!(db.get(&"deleted".into(), 1).await.unwrap(), None);
+    assert_eq!(db.scan(&"list".into(), 0, 10, None).await.unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn planner_uses_an_eligible_suffix_when_first_window_is_too_large() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = config(&dir, 3);
+    opts.compaction = Compaction::Tiered {
+        fan_in: 3,
+        max_input_bytes: 1000,
+    };
+    let db = DB::open(opts).await.unwrap();
+    for n in 0..4 {
+        let mut b = WriteBatch::new();
+        // Each row has a one-byte key and 19 bytes of framing.
+        b.set(
+            "a".into(),
+            n,
+            Bytes::from(vec![1; if n == 0 { 680 } else { 180 }]),
+            None,
+        );
+        db.update(b).await.unwrap();
+        db.flush().await.unwrap();
+    }
+    let stats = db.run_stats().await;
+    assert_eq!(
+        stats
+            .iter()
+            .map(|s| (s.level, s.row_bytes))
+            .collect::<Vec<_>>(),
+        vec![(0, Some(700)), (1, Some(600))]
+    );
+    assert_eq!(db.scan(&"a".into(), 0, 3, None).await.unwrap().len(), 4);
 }

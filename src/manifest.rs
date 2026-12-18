@@ -37,19 +37,35 @@ impl ManifestData {
             "invalid manifest checksum or legacy database"
         );
         let mut data = Self::try_from(Bytes::copy_from_slice(payload))?;
-        ensure!(data.version == 2, "unsupported manifest version");
+        ensure!(
+            matches!(data.version, 2 | 3),
+            "unsupported manifest version"
+        );
         ensure!(
             data.options.num_partitions == options.num_partitions,
             "partition count mismatch"
         );
+        // Version 3 orders immutable runs by visibility, independent of
+        // their file IDs. A replacement can be older than the active WAL
+        // even though its ID was allocated later. WAL order stays strict.
+        let mut seen = std::collections::HashSet::new();
         let mut last = 0;
+        for id in &data.table_ids {
+            ensure!(
+                id.as_u64() > 0 && id.as_u64() < data.next_table_id && seen.insert(*id),
+                "invalid table ID"
+            );
+            if data.version == 2 {
+                ensure!(id.as_u64() > last, "invalid manifest table order");
+                last = id.as_u64();
+            }
+        }
         for id in data
-            .table_ids
+            .sealed_memtable_ids
             .iter()
-            .chain(&data.sealed_memtable_ids)
             .chain(&data.active_memtable_id)
         {
-            ensure!(id.as_u64() > last, "invalid manifest table order");
+            ensure!(id.as_u64() > last && seen.insert(*id), "invalid WAL order");
             last = id.as_u64();
         }
         ensure!(
@@ -238,6 +254,8 @@ pub mod fbs {
             Ok(DBOptions {
                 link_runs: true,
                 cache_limits: None,
+                compaction: Default::default(),
+                index_residency: Default::default(),
                 data_dir,
                 max_memtables,
                 max_memtable_size,

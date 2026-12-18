@@ -101,6 +101,10 @@ impl Runs {
         if !link {
             filter.clear();
         }
+        self.append(Arc::new(table), &filter);
+    }
+
+    fn append(&mut self, table: Arc<DiskTable>, filter: &[u64]) {
         if self
             .0
             .last()
@@ -111,7 +115,7 @@ impl Runs {
         let band = Arc::make_mut(self.0.last_mut().unwrap());
         #[cfg(feature = "bench-metrics")]
         let old = band.lines.capacity();
-        band.push(Arc::new(table), &filter);
+        band.push(table, filter);
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.index_bytes += (band.lines.capacity() - old) * 64);
     }
@@ -151,5 +155,78 @@ impl Runs {
             .iter()
             .rev()
             .flat_map(move |band| band.candidates(hash, mask))
+    }
+}
+
+impl Runs {
+    /// Pick the oldest complete tier first. Only contiguous runs can
+    /// replace one another without changing the visibility of other runs.
+    pub(crate) fn plan(&self, options: &crate::DBOptions) -> Option<std::ops::Range<usize>> {
+        let crate::Compaction::Tiered {
+            fan_in,
+            max_input_bytes,
+        } = options.compaction
+        else {
+            return None;
+        };
+        if options.cache_limits.is_some() {
+            return None;
+        }
+        let mut level = 0;
+        let mut first = 0;
+        let mut bytes = 0;
+        for (i, table) in self.tables().enumerate() {
+            if level != table.level || table.row_bytes > max_input_bytes - bytes {
+                first = i;
+                level = table.level;
+                bytes = 0;
+            }
+            if level == u8::MAX || table.row_bytes > max_input_bytes {
+                first = i + 1;
+                continue;
+            }
+            bytes += table.row_bytes;
+            if i + 1 - first == fan_in {
+                return Some(first..i + 1);
+            }
+        }
+        None
+    }
+
+    /// Share untouched bands and rebuild only those intersecting the merge.
+    pub(crate) fn replace(
+        &self,
+        span: std::ops::Range<usize>,
+        replacement: DiskTable,
+        link: bool,
+    ) -> Self {
+        let mut result = Self::default();
+        let mut replacement = Some(replacement);
+        let mut base = 0;
+        for band in &self.0 {
+            let end = base + band.tables.len();
+            if end <= span.start || base >= span.end {
+                result.0.push(band.clone());
+            } else {
+                let width = (band.first + band.tables.len()).next_power_of_two();
+                for (lane, table) in band.tables.iter().enumerate() {
+                    let i = base + lane;
+                    if i == span.start {
+                        result.push(replacement.take().unwrap(), link);
+                    }
+                    if !span.contains(&i) {
+                        let filter: Vec<_> = (0..band.words)
+                            .map(|j| {
+                                let slot = j * width + band.first + lane;
+                                band.lines[slot / 8].0[slot % 8]
+                            })
+                            .collect();
+                        result.append(table.clone(), &filter);
+                    }
+                }
+            }
+            base = end;
+        }
+        result
     }
 }

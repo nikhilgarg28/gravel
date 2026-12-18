@@ -1,5 +1,40 @@
 use std::path::PathBuf;
 
+/// Size-tiered merges apply to retained data only. FIFO caches always
+/// evict in publication order, independent of this setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compaction {
+    Manual,
+    /// Promote consecutive files of one level. The byte ceiling bounds
+    /// the sum of uncompressed row sizes for a single automatic merge.
+    Tiered {
+        fan_in: usize,
+        max_input_bytes: u64,
+    },
+}
+impl Default for Compaction {
+    fn default() -> Self {
+        Self::Tiered {
+            fan_in: 8,
+            max_input_bytes: 512 << 20,
+        }
+    }
+}
+
+/// Which fingerprint groups to retain in the heap. Level zero covers
+/// every run. Positive thresholds keep newly flushed runs fully indexed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndexResidency {
+    #[default]
+    Full,
+    Offsets {
+        min_level: u8,
+    },
+    Paged {
+        min_level: u8,
+    },
+}
+
 /// Destructive FIFO eviction for disposable caches only. Limits apply to
 /// published data and index files per logical shard, excluding WALs and builds.
 #[derive(Clone, Copy, Debug)]
@@ -14,6 +49,8 @@ pub struct DBOptions {
     pub link_runs: bool,
     /// None retains all records. Some evicts whole runs, oldest first.
     pub cache_limits: Option<CacheLimits>,
+    pub compaction: Compaction,
+    pub index_residency: IndexResidency,
     pub data_dir: PathBuf,
     /// Active and sealed memtables combined. Must be at least two.
     pub max_memtables: usize,
@@ -35,6 +72,8 @@ impl DBOptions {
         Self {
             link_runs: true,
             cache_limits: None,
+            compaction: Compaction::default(),
+            index_residency: IndexResidency::Full,
             data_dir,
             max_memtables,
             max_memtable_size,

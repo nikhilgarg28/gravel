@@ -82,8 +82,8 @@ impl Value {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
-                        .as_secs() as u32;
-                    now >= exp.get()
+                        .as_secs();
+                    now >= u64::from(exp.get())
                 } else {
                     false
                 }
@@ -95,7 +95,7 @@ impl Value {
     pub fn data(&self) -> Option<Bytes> {
         match self {
             Value::Tombstone => None,
-            Value::Data { bytes, .. } if self.is_expired() => None,
+            Value::Data { .. } if self.is_expired() => None,
             Value::Data { bytes, .. } => Some(bytes.clone()),
         }
     }
@@ -134,8 +134,9 @@ impl WriteBatch {
             let expiry_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_secs() as u32
-                + ttl;
+                .as_secs()
+                .saturating_add(u64::from(ttl))
+                .min(u64::from(u32::MAX)) as u32;
             std::num::NonZeroU32::new(expiry_secs)
         });
         self.entries.push((

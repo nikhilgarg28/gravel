@@ -445,3 +445,14 @@ async fn cache_only_evicts_a_prefix_and_recovers_interrupted_cleanup() {
     assert!(db.get(&"too".into(), 1).await.unwrap().is_none());
     assert!(!dir.path().join("14.index.grvl").exists());
 }
+
+#[tokio::test]
+async fn ttl_saturates_instead_of_wrapping_to_an_expired_value() {
+    let dir = TempDir::new().unwrap();
+    let db = DB::open(options(&dir)).await.unwrap();
+    let mut b = WriteBatch::new();
+    b.set("ttl".into(), 0, "live".into(), Some(u32::MAX));
+    db.update(b).await.unwrap();
+    db.flush().await.unwrap();
+    assert_eq!(db.get(&"ttl".into(), 0).await.unwrap(), Some("live".into()));
+}

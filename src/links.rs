@@ -42,6 +42,7 @@ struct Line([u64; 8]);
 #[derive(Clone, Default)]
 struct Band {
     tables: Vec<Arc<DiskTable>>,
+    first: usize,
     words: usize,
     lines: Vec<Line>,
 }
@@ -76,7 +77,7 @@ impl Band {
         let words = if self.words == 0 {
             &[u64::MAX; 8][..n]
         } else {
-            let j = bucket(hash, self.words) * n.next_power_of_two();
+            let j = bucket(hash, self.words) * (n + self.first).next_power_of_two() + self.first;
             &self.lines[j / 8].0[j % 8..j % 8 + n]
         };
         self.tables
@@ -99,7 +100,7 @@ impl Runs {
         if self
             .0
             .last()
-            .is_none_or(|b| b.tables.len() == 8 || b.words != filter.len())
+            .is_none_or(|b| b.first != 0 || b.tables.len() == 8 || b.words != filter.len())
         {
             self.0.push(Arc::default());
         }
@@ -109,6 +110,35 @@ impl Runs {
         band.push(Arc::new(table), &filter);
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.index_bytes += (band.lines.capacity() - old) * 64);
+    }
+
+    /// Retiring only an oldest prefix prevents deleted keys from resurfacing.
+    /// Keep lane positions stable for a partially evicted band.
+    pub(crate) fn trim(&mut self, limits: Option<crate::CacheLimits>) -> usize {
+        let Some(limits) = limits else { return 0 };
+        let mut bytes = limits.max_bytes;
+        let mut keep = 0;
+        let mut total = 0;
+        for table in self.0.iter().rev().flat_map(|b| b.tables.iter().rev()) {
+            if total == keep && keep < limits.max_runs && table.file_bytes <= bytes {
+                bytes -= table.file_bytes;
+                keep += 1;
+            }
+            total += 1;
+        }
+        let mut n = total - keep;
+        while n > 0 {
+            let count = self.0[0].tables.len();
+            if count > n {
+                let band = Arc::make_mut(&mut self.0[0]);
+                band.tables.drain(..n);
+                band.first += n;
+                break;
+            }
+            n -= count;
+            self.0.remove(0);
+        }
+        total - keep
     }
 
     pub(crate) fn candidates(&self, hash: u64) -> impl Iterator<Item = &Arc<DiskTable>> {

@@ -14,6 +14,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use uuid::Uuid;
 
 pub struct DiskTable {
+    pub(crate) file_bytes: u64,
     pub(crate) filter: Vec<u64>,
     id: TableId,
     num_partitions: u64,
@@ -134,6 +135,7 @@ impl DiskTable {
                     .sum::<usize>();
         });
         Ok(Self {
+            file_bytes: data_len + index.len() as u64 + 12,
             filter,
             id,
             num_partitions,

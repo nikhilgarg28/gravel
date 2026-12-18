@@ -19,5 +19,5 @@ mod utils;
 pub use db::DB;
 pub use disk::DiskTable as GravelTable;
 pub use error::{GravelError, GravelResult};
-pub use options::DBOptions;
+pub use options::{CacheLimits, DBOptions};
 pub use table::{ROTable, Table, TableId, Value, WriteBatch};

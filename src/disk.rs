@@ -14,6 +14,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use uuid::Uuid;
 
 pub struct DiskTable {
+    pub(crate) filter: Vec<u64>,
     id: TableId,
     num_partitions: u64,
     l0_efs: Vec<EF>,
@@ -57,6 +58,22 @@ impl DiskTable {
             pos_offset + 4 + 12 * footer.num_partitions as usize == index.len() - 64,
             "bad partition offsets"
         );
+        // V2 readers use explicit offsets, so a checksummed filter before
+        // the partition directory is backwards compatible. Old footers are zero.
+        let filter_len = if &footer._padding[..4] == b"BLM1" {
+            let bytes = u32::from_le_bytes(footer._padding[4..8].try_into()?) as usize;
+            ensure!(
+                bytes <= pos_offset && bytes % 8 == 0,
+                "invalid run filter length"
+            );
+            bytes
+        } else {
+            0
+        };
+        let filter = index[pos_offset - filter_len..pos_offset]
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .collect();
         let mut partition_index_footer_reader = Cursor::new(&index[pos_offset..]);
         let mut count_buf = [0u8; 4];
         std::io::Read::read_exact(&mut partition_index_footer_reader, &mut count_buf)?;
@@ -80,7 +97,7 @@ impl DiskTable {
             let part_start = footer.offset as usize;
             ensure!(
                 part_start + footer.num_groups as usize * 64 + footer.num_ef_bytes as usize
-                    <= pos_offset,
+                    <= pos_offset - filter_len,
                 "bad index range"
             );
             let mut groups = Vec::with_capacity(footer.num_groups as usize);
@@ -117,6 +134,7 @@ impl DiskTable {
                     .sum::<usize>();
         });
         Ok(Self {
+            filter,
             id,
             num_partitions,
             l0_efs,
@@ -274,11 +292,24 @@ impl DiskTable {
         }
 
         // Write partition positions array to index file
-        let partition_pos_offset = index_offset;
+        let filter = crate::links::build(memtable.inner().keys().map(|k| k.1));
+        let filter_len = u32::try_from(filter.len() * 8)?;
+        let partition_pos_offset = index_offset
+            .checked_add(filter_len)
+            .context("index too large")?;
+        for word in filter {
+            index_writer.write_u64_le(word).await?;
+        }
         write_partition_footers(&mut index_writer, &partition_footers).await?;
 
         // Write footer to index file
-        write_footer(&mut index_writer, partition_pos_offset, num_partitions).await?;
+        write_footer(
+            &mut index_writer,
+            partition_pos_offset,
+            num_partitions,
+            filter_len,
+        )
+        .await?;
 
         // Flush and close both files
         data_writer.flush().await?;
@@ -473,12 +504,16 @@ async fn write_footer(
     writer: &mut BufWriter<File>,
     offset: u32,
     num_partitions: u64,
+    filter_len: u32,
 ) -> anyhow::Result<u64> {
+    let mut padding = [0; 57];
+    padding[..4].copy_from_slice(b"BLM1");
+    padding[4..8].copy_from_slice(&filter_len.to_le_bytes());
     let footer = Footer {
         version: 2,
         num_partitions: num_partitions as u16,
         partition_pos_offset: offset,
-        _padding: [0; 57],
+        _padding: padding,
     };
     footer.write(writer).await
 }

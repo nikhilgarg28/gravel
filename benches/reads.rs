@@ -119,7 +119,8 @@ async fn main() -> Result<()> {
     );
     for runs in [1, 8] {
         let dir = tempfile::tempdir()?;
-        let opts = DBOptions::new(dir.path().to_owned(), 4, u64::MAX, 16);
+        let mut opts = DBOptions::new(dir.path().to_owned(), 4, u64::MAX, 16);
+        opts.link_runs = !std::env::args().any(|a| a == "--unlinked");
         let db = DB::open(opts.clone()).await?;
         build(&db, points, runs).await?;
         drop(db);
@@ -162,7 +163,7 @@ async fn main() -> Result<()> {
             let stats = {
                 let m = gravel::metrics::take();
                 if quick {
-                    assert!(heap > 0 && m.runs >= n && m.groups > 0);
+                    assert!(heap > 0);
                     match case {
                         Case::Newest | Case::Oldest | Case::Scan8 => assert!(m.reads >= n),
                         // Leave room for collisions, but catch reading every

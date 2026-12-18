@@ -1,5 +1,6 @@
 use crate::disk::DiskTable;
 use crate::error::{GravelError, GravelResult};
+use crate::links::Runs;
 use crate::manifest::ManifestData;
 use crate::memtable::{Memtable, Wal};
 use crate::options::DBOptions;
@@ -32,8 +33,8 @@ struct Writer {
 
 struct View {
     active: Memtable,
-    // Oldest first. Publication replaces a sealed memtable in its existing slot.
-    runs: Arc<Vec<Arc<dyn ROTable>>>,
+    sealed: Arc<VecDeque<Arc<Memtable>>>,
+    runs: Arc<Runs>,
 }
 
 impl DB {
@@ -61,7 +62,7 @@ impl DB {
             .open(dir.join("LOCK"))?;
         lock.try_lock()
             .context("database directory already in use")?;
-        let mut runs: Vec<Arc<dyn ROTable>> = Vec::new();
+        let mut runs = Runs::default();
         let mut pending = VecDeque::new();
         let (manifest, wal, wal_bytes, active) =
             if let Some(manifest) = ManifestData::load(&options).await? {
@@ -69,7 +70,7 @@ impl DB {
                     let table = DiskTable::open(id, dir.clone())
                         .await
                         .with_context(|| format!("opening table {id}"))?;
-                    runs.push(Arc::new(table));
+                    runs.push(table, options.link_runs);
                 }
                 let mut crc = manifest.cumulative_crc32;
                 for &id in &manifest.sealed_memtable_ids {
@@ -77,8 +78,7 @@ impl DB {
                     let mut sealed = Memtable::new(id, options.num_partitions);
                     sealed.apply(&entries);
                     let sealed = Arc::new(sealed);
-                    pending.push_back((sealed.clone(), end_crc));
-                    runs.push(sealed);
+                    pending.push_back((sealed, end_crc));
                     crc = end_crc;
                 }
                 let id = manifest.active_memtable_id.context("missing active WAL")?;
@@ -126,6 +126,7 @@ impl DB {
                 manifest.publish().await?;
                 (manifest, wal, 0, Memtable::new(id, options.num_partitions))
             };
+        let sealed = Arc::new(pending.iter().map(|(m, _)| m.clone()).collect());
         let db = Self(Arc::new(Inner {
             writer: Mutex::new(Writer {
                 manifest,
@@ -137,6 +138,7 @@ impl DB {
             builder: Mutex::new(()),
             view: RwLock::new(View {
                 active,
+                sealed,
                 runs: Arc::new(runs),
             }),
             _lock: lock,
@@ -166,14 +168,19 @@ impl DB {
     }
 
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
-        let runs = {
+        let (sealed, runs) = {
             let view = self.0.view.read().await;
             if let Some(value) = view.active.get(key, ordinal).await? {
                 return Ok(value.data());
             }
-            view.runs.clone()
+            (view.sealed.clone(), view.runs.clone())
         };
-        for run in runs.iter().rev() {
+        for run in sealed.iter().rev() {
+            if let Some(value) = run.get(key, ordinal).await? {
+                return Ok(value.data());
+            }
+        }
+        for run in runs.candidates(crate::utils::hash(key)) {
             if let Some(value) = run.get(key, ordinal).await? {
                 return Ok(value.data());
             }
@@ -192,12 +199,21 @@ impl DB {
         if min > max || limit == Some(0) {
             return Ok(Vec::new());
         }
-        let (mut rows, runs) = {
+        let (mut rows, sealed, runs) = {
             let view = self.0.view.read().await;
             let active = view.active.scan(key, min, max, None).await?;
-            (BTreeMap::from_iter(active), view.runs.clone())
+            (
+                BTreeMap::from_iter(active),
+                view.sealed.clone(),
+                view.runs.clone(),
+            )
         };
-        for run in runs.iter().rev() {
+        for run in sealed.iter().rev() {
+            for (ord, value) in run.scan(key, min, max, None).await? {
+                rows.entry(ord).or_insert(value);
+            }
+        }
+        for run in runs.candidates(crate::utils::hash(key)) {
             for (ord, value) in run.scan(key, min, max, None).await? {
                 rows.entry(ord).or_insert(value);
             }
@@ -256,7 +272,7 @@ impl Writer {
             &mut view.active,
             Memtable::new(id, options.num_partitions),
         ));
-        Arc::make_mut(&mut view.runs).push(sealed.clone());
+        Arc::make_mut(&mut view.sealed).push_back(sealed.clone());
         self.pending.push_back((sealed, crc));
         self.wal = wal;
         self.wal_bytes = 0;
@@ -293,12 +309,15 @@ impl Inner {
             // Writes may have rotated more WALs during the build. Start from
             // the current manifest, never the one at build start.
             let mut next = writer.manifest.clone();
-            let slot = next.table_ids.len();
             next.table_ids.push(id);
             next.sealed_memtable_ids.remove(0);
             next.cumulative_crc32 = crc;
             writer.record(next.publish().await)?;
-            Arc::make_mut(&mut self.view.write().await.runs)[slot] = Arc::new(disk);
+            {
+                let mut view = self.view.write().await;
+                Arc::make_mut(&mut view.runs).push(disk, next.options.link_runs);
+                Arc::make_mut(&mut view.sealed).pop_front();
+            }
             writer.manifest = next;
             writer.pending.pop_front();
             drop(writer);

@@ -7,6 +7,7 @@ mod error;
 #[rustfmt::skip]
 #[allow(unused_imports, dead_code, unsafe_op_in_unsafe_fn, mismatched_lifetime_syntaxes)]
 mod generated;
+mod links;
 mod manifest;
 mod memtable;
 #[cfg(feature = "bench-metrics")]

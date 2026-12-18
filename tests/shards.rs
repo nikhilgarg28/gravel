@@ -135,3 +135,31 @@ async fn bounded_queues_under_reads_writes_and_builds() {
     }
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn explicit_io_backend_never_silently_falls_back() {
+    use gravel::IoBackend;
+    let dir = TempDir::new().unwrap();
+    let mut opts = options(&dir);
+    opts.workers = 1;
+    opts.io = IoBackend::Positional;
+    let db = ShardedDB::open(opts.clone()).await.unwrap();
+    assert_eq!(db.io_backends(), &[IoBackend::Positional]);
+    let key = Bytes::from("backend");
+    db.update(put(key.clone(), 0)).await.unwrap();
+    db.close().await.unwrap();
+    opts.io = IoBackend::IoUring;
+    let result = ShardedDB::open(opts).await;
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    if tokio_uring::uring_builder().build(8).is_ok() {
+        let db = result.unwrap();
+        assert_eq!(db.io_backends(), &[IoBackend::IoUring]);
+        assert_eq!(db.get(&key, 0).await.unwrap().unwrap(), &[0u8; 8][..]);
+        db.close().await.unwrap();
+        eprintln!("verified io_uring block read");
+        return;
+    }
+    let err = result.err().expect("strict ring mode should fail");
+    assert!(err.to_string().contains("io_uring"), "{err:#}");
+    eprintln!("verified strict rejection on this host: {err}");
+}

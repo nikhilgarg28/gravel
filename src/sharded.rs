@@ -1,4 +1,5 @@
 //! Stable key placement over a configurable set of single-owner threads.
+use crate::IoBackend;
 use crate::{DB, DBOptions, GravelError, GravelResult, Table, TableId, WriteBatch, utils};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -37,6 +38,7 @@ pub(crate) fn background<T: Send + 'static>(
 pub struct ShardOptions {
     /// Root directory and per-shard settings, including any cache limits.
     pub db: DBOptions,
+    pub io: IoBackend,
     /// Persisted at creation. A key and all its ordinals share a single shard.
     pub shards: usize,
     /// May change across restarts.
@@ -49,6 +51,7 @@ impl ShardOptions {
     pub fn new(db: DBOptions, workers: usize) -> Self {
         Self {
             db,
+            io: IoBackend::Auto,
             shards: 256,
             workers,
             queue_depth: 128,
@@ -74,6 +77,7 @@ struct Worker {
 pub struct ShardedDB {
     shards: usize,
     workers: Vec<Worker>,
+    backends: Vec<IoBackend>,
 }
 
 impl ShardedDB {
@@ -119,6 +123,7 @@ impl ShardedDB {
         let mut db = Self {
             shards: options.shards,
             workers: Vec::new(),
+            backends: Vec::new(),
         };
         let mut startup = Vec::new();
         for id in 0..options.workers {
@@ -130,10 +135,7 @@ impl ShardedDB {
                 .name(format!("gravel-{id}"))
                 .spawn(move || {
                     let _lock = guard;
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    rt.block_on(serve(id, config, rx, ready))
+                    config.io.run(serve(id, config, rx, ready))
                 });
             match thread {
                 Ok(thread) => db.workers.push(Worker { tx, thread }),
@@ -145,12 +147,19 @@ impl ShardedDB {
             startup.push(started);
         }
         for started in startup {
-            if started.await.is_err() {
+            if let Ok(backend) = started.await {
+                db.backends.push(backend);
+            } else {
                 db.close().await?;
                 anyhow::bail!("worker exited during startup");
             }
         }
         Ok(db)
+    }
+
+    /// Actual backend in worker ID order. Never reports Auto.
+    pub fn io_backends(&self) -> &[IoBackend] {
+        &self.backends
     }
 
     pub fn shard_for(&self, key: &[u8]) -> usize {
@@ -254,7 +263,7 @@ async fn serve(
     id: usize,
     options: ShardOptions,
     mut rx: mpsc::Receiver<(usize, Request)>,
-    ready: oneshot::Sender<()>,
+    ready: oneshot::Sender<IoBackend>,
 ) -> Result<()> {
     let executor = ExecutorBuilder::new()
         .with_queue(FOREGROUND, 8)
@@ -285,7 +294,7 @@ async fn serve(
         };
         shards.push(db);
     }
-    if ready.send(()).is_err() {
+    if ready.send(IoBackend::current()).is_err() {
         return Ok(());
     }
     executor

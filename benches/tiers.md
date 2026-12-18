@@ -116,6 +116,28 @@ subsequent change to relay remote I/O wakeups through the owner thread.
 The first large run used the same default workload before the small
 control flag and sharded stats were added.
 
+## Peak memory during a large cascade
+
+The `--large` variant uses 64 flushes of 28,672 distinct keys, 256-byte
+values, an 8 MiB WAL target, 16 partitions and eight-way promotion. Both
+revisions use full groups at levels zero and one, offsets at level two
+and linked filters. The last merge processes 1,835,008 rows (495.25 MiB
+of decoded rows). Both produced a 495,058,142-byte run, then reopened
+it and verified boundary keys from all 64 inputs.
+
+| Library revision | Peak process RSS (KiB) |
+| --- | ---: |
+| `16284a5` with the same enlarged benchmark | 71,884 |
+| Streaming merge and index open at `b6a3204` | 58,544 |
+
+These are individual Linux `wait4` high-water marks on the release binary,
+excluding Cargo. This includes the input batches, memtables, runtime,
+allocator, index and filters over the whole process lifetime. It excludes
+the kernel's buffered file cache. The machine also ran other jobs, so
+this comparison makes no timing claim. The observed reduction is about
+19%. A different key density, value size, partition skew or number of
+concurrent builds can change the peak substantially.
+
 ## Reproduction
 
 Run in the repository root with Rust 1.89 or newer. The original timings
@@ -124,6 +146,7 @@ option checks correctness on smaller data in CI.
 
 ```sh
 cargo bench --locked --bench tiers
+cargo bench --locked --bench tiers -- --large
 cargo bench --locked --bench working_set -- --small
 cargo bench --locked --bench working_set
 cargo bench --locked --features bench-metrics --bench reads -- --index-model

@@ -23,3 +23,35 @@ pub(crate) fn record(f: impl FnOnce(&mut Counters)) {
 pub fn take() -> Counters {
     COUNTERS.take()
 }
+
+/// Model replacing the fingerprint groups of one table with a flat
+/// directory of u32 offsets. Keep this separate from timed measurements.
+#[derive(Clone, Copy, Default)]
+pub struct IndexModel {
+    pub groups: usize,
+    pub probes: u64,
+    pub reads: u64,
+    pub predecessors: u64,
+}
+
+thread_local! {
+    static TRACK: Cell<Option<u64>> = const {Cell::new(None)};
+    static MODEL: Cell<IndexModel> = Cell::default();
+}
+
+pub fn track_index(id: u64) {
+    TRACK.set(Some(id));
+    MODEL.take();
+}
+
+pub fn take_index() -> IndexModel {
+    MODEL.take()
+}
+
+pub(crate) fn observe(id: crate::TableId, f: impl FnOnce(&mut IndexModel)) {
+    if TRACK.get() == Some(id.as_u64()) {
+        let mut stats = MODEL.get();
+        f(&mut stats);
+        MODEL.set(stats);
+    }
+}

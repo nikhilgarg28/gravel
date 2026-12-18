@@ -147,6 +147,10 @@ impl DiskTable {
         }
         ensure!(end == 0, "invalid first block offset");
         #[cfg(feature = "bench-metrics")]
+        crate::metrics::observe(id, |m| {
+            m.groups += l1_groups.iter().map(Vec::len).sum::<usize>();
+        });
+        #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| {
             m.index_bytes += l0_efs.capacity() * size_of::<EF>()
                 + l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
@@ -878,6 +882,11 @@ impl DiskTable {
         let groups = &self.l1_groups[partition as usize];
 
         // Find candidate groups using EF
+        #[cfg(feature = "bench-metrics")]
+        crate::metrics::observe(self.id, |m| {
+            m.probes += 1;
+            m.predecessors += u64::from(ef.upper_bound_exact(signature) > 0);
+        });
         let (start, end) = ef.upper_bound_approx_range(signature, 4);
         assert!(
             start <= end && end <= groups.len(),
@@ -901,6 +910,8 @@ impl DiskTable {
             let value = if let Some(row) = hit {
                 row?
             } else {
+                #[cfg(feature = "bench-metrics")]
+                crate::metrics::observe(self.id, |m| m.reads += 1);
                 self.load_group(group, key, ordinal, ordinal, capacity)
                     .await?
                     .pop()

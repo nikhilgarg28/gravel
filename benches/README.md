@@ -19,7 +19,8 @@ allows up to four compressed group reads for 64 absent-key scans across
 eight runs. Build output goes to stderr.
 
 See [the worker and read profile](scaling.md) for CPU accounting, batch sizes,
-prefetch and decoded caching. The [routing study](routing.md) measures filters
+prefetch and decoded caching. The [cold index model](index-model.md) examines
+the tradeoff between index RAM and extra reads. The [routing study](routing.md) measures filters
 and the earlier worker implementation.
 The [earlier fingerprint study](results.md) predates cross-run filtering.
 Use the specified revisions to reproduce the historical results. The CSV

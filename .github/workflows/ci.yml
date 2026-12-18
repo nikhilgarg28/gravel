@@ -30,6 +30,7 @@ jobs:
         run: |
           cargo bench --locked --features bench-metrics --bench reads -- --quick
           cargo bench --locked --features bench-metrics --bench reads -- --quick --unlinked
+          cargo bench --locked --features bench-metrics --bench reads -- --quick --index-model
           cargo bench --locked --bench shards -- --quick
           cargo bench --locked --bench scaling -- --quick
           cargo bench --locked --bench components -- --quick

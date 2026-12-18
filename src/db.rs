@@ -1,482 +1,362 @@
+use crate::disk::DiskTable;
 use crate::error::{GravelError, GravelResult};
-use crate::manifest::Manifest;
-use crate::memtable::{Memtable, ROMemtable};
+use crate::manifest::ManifestData;
+use crate::memtable::{Memtable, Wal};
 use crate::options::DBOptions;
-use crate::table::{GravelTable, ROTable, Table, TableId, Value};
-use anyhow::Result;
+use crate::table::{ROTable, Table, TableId, WriteBatch};
+use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use tokio::sync::{RwLock, mpsc};
+use tokio::fs;
+use tokio::sync::{Mutex, RwLock};
 
-/// Internal state for memtables (active + sealed)
-struct MemtableState {
+/// A single owner per directory. Share a DB with Arc across callers.
+pub struct DB(Arc<Inner>);
+
+struct Inner {
+    writer: Mutex<Writer>,
+    // Serialize builds in seal order without holding the writer lock during compression.
+    builder: Mutex<()>,
+    view: RwLock<View>,
+    _lock: std::fs::File,
+}
+
+struct Writer {
+    manifest: ManifestData,
+    wal: Wal,
+    wal_bytes: u64,
+    pending: VecDeque<(Arc<Memtable>, u32)>,
+    failure: Option<String>,
+}
+
+struct View {
     active: Memtable,
-    sealed: VecDeque<Arc<ROMemtable>>, // newest is at index 0
-}
-
-// TODO: should guard management move inside MemtableState?
-impl MemtableState {
-    /// Remove a sealed memtable by ID. Returns error if not found.
-    fn remove_sealed(&mut self, id: TableId) -> Result<Arc<ROMemtable>> {
-        let index = self
-            .sealed
-            .iter()
-            .position(|romemtable| romemtable.id() == id);
-        match index {
-            Some(index) => {
-                let sealed = self
-                    .sealed
-                    .remove(index)
-                    .expect("Sealed memtable not found");
-                Ok(sealed)
-            }
-            None => Err(anyhow::anyhow!("Sealed memtable {} not found", id)),
-        }
-    }
-}
-
-impl Drop for DB {
-    fn drop(&mut self) {
-        // Abort all background table build tasks
-        // We need to use blocking operations since Drop is synchronous
-        let handles_arc =
-            std::mem::replace(&mut self.build_handles, Arc::new(RwLock::new(Vec::new())));
-
-        // Try to unwrap the Arc - if it fails, we can't clean up (best-effort)
-        if let Ok(handles_lock) = Arc::try_unwrap(handles_arc) {
-            // We have exclusive access, but we need to get the Vec out of the RwLock
-            // Since we're in Drop (synchronous), we can't await, so we use blocking
-            // This is a best-effort cleanup - if we can't get the lock, we skip it
-            if let Ok(runtime_handle) = tokio::runtime::Handle::try_current() {
-                runtime_handle.block_on(async {
-                    let handles_guard = handles_lock.read().await;
-                    for task_handle in handles_guard.iter() {
-                        task_handle.abort();
-                    }
-                });
-            }
-        }
-        // If Arc::try_unwrap fails, there are other references and we can't clean up
-        // This is acceptable - the tasks will complete or be cleaned up by the runtime
-    }
-}
-
-pub struct DB {
-    // Single lock for all memtables (active + sealed) - reduces lock acquisitions for reads
-    memtables: Arc<RwLock<MemtableState>>,
-    // Separate lock for disk tables
-    tables: Arc<RwLock<VecDeque<Arc<dyn ROTable>>>>, // newest is at index 0
-    build_handles: Arc<RwLock<Vec<tokio::task::JoinHandle<()>>>>, // Background table build tasks
-    options: DBOptions,
-    manifest: Arc<Manifest>,
-    pending_table_builds: Arc<RwLock<VecDeque<TableId>>>, // memtable_ids in order (memtable_id == table_id)
-    sealed_crc32s: Arc<RwLock<HashMap<TableId, u32>>>,    // Map from memtable_id to WAL CRC32
-    persistence_tx: mpsc::Sender<TableId>, // memtable_id (which is also the table_id)
+    // Oldest first. Publication replaces a sealed memtable in its existing slot.
+    runs: Arc<Vec<Arc<dyn ROTable>>>,
 }
 
 impl DB {
-    /// Create a new DB instance
+    /// Open a new or existing database. Partition count is fixed at creation.
     pub async fn open(options: DBOptions) -> Result<Self> {
-        let dir = options.data_dir.clone();
-        let manifest_path = dir.join("manifest");
-
-        // Load or create manifest
-        // TODO: pass dbdir to manifest open - it should manage
-        // its own path internally
-        let manifest = Arc::new(Manifest::open(manifest_path, options.clone()).await?);
-
-        // Load table IDs from manifest and open GravelTables
-        let mut tables = VecDeque::new();
-        for table_id in manifest.table_ids().await.iter() {
-            if let Ok(gravel_table) = GravelTable::open(*table_id, dir.clone()).await {
-                tables.push_front(Arc::new(gravel_table) as Arc<dyn ROTable>);
-            }
-        }
-
-        // Get manifest's cumulative_crc32 (committed state)
-        let manifest_crc32 = manifest.cumulative_crc32().await;
-
-        // Replay WAL files for sealed memtables (in order)
-        let mut sealed_memtables = VecDeque::new();
-        let mut last_wal_crc32 = manifest_crc32;
-
-        for sealed_id in manifest.sealed_memtable_ids().await.iter() {
-            // WAL file is guaranteed to exist for sealed memtables in manifest
-            // Open memtable from WAL (this internally calls WAL::open and populates the memtable)
-            let (memtable, final_crc32) = Memtable::open(
-                *sealed_id,
-                dir.clone(),
-                options.num_partitions,
-                last_wal_crc32,
-                options.wal_fsync_interval_ms,
-            )
-            .await?;
-            last_wal_crc32 = final_crc32;
-            // Seal the memtable to get ROMemtable, wrap in Arc
-            // TODO: what if their tables were built but just never loaded?
-            // TODO: who does 'persist' for these - maybe memtable.seal should?
-            let sealed_romemtable = memtable.seal().await?;
-            sealed_memtables.push_front(Arc::new(sealed_romemtable));
-        }
-
-        // Handle active memtable - if one exists in manifest, it means recovery
-        // In that case, open it and add it to sealed memtables, then create a new active one
-        if let Some(active_id) = manifest.active_memtable_id().await {
-            // Recovery case: the active memtable from previous session has a WAL
-            // Open it and add it to sealed memtables
-            let (memtable, final_crc32) = Memtable::open(
-                active_id,
-                dir.clone(),
-                options.num_partitions,
-                last_wal_crc32,
-                options.wal_fsync_interval_ms,
-            )
-            .await?;
-            last_wal_crc32 = final_crc32;
-            let sealed_romemtable = memtable.seal().await?;
-            sealed_memtables.push_front(Arc::new(sealed_romemtable));
-        }
-        // create a new active memtable
-        let active_id = manifest.incr_table_id().await;
-        let active_memtable = Memtable::new(
-            active_id,
-            dir.clone(),
-            options.num_partitions,
-            last_wal_crc32,
-            options.wal_fsync_interval_ms,
-        )
-        .await?;
-
-        let (persistence_tx, persistence_rx) = mpsc::channel::<TableId>(100);
-        let db = DB {
-            memtables: Arc::new(RwLock::new(MemtableState {
-                active: active_memtable,
-                sealed: sealed_memtables,
-            })),
-            tables: Arc::new(RwLock::new(tables)),
-            build_handles: Arc::new(RwLock::new(Vec::new())),
-            options,
-            manifest,
-            pending_table_builds: Arc::new(RwLock::new(VecDeque::<TableId>::new())),
-            sealed_crc32s: Arc::new(RwLock::new(HashMap::new())),
-            persistence_tx,
-        };
-
-        // Start background persistence listener task
-        db.start_persistence_listener(persistence_rx);
-
+        ensure!(
+            (1..=u16::MAX as u64).contains(&options.num_partitions),
+            "invalid partition count"
+        );
+        ensure!(
+            options.max_memtables >= 2 && u32::try_from(options.max_memtables).is_ok(),
+            "need space for an active and sealed memtable"
+        );
+        ensure!(
+            options.wal_fsync_interval_ms != Some(0),
+            "zero WAL sync interval"
+        );
+        let dir = &options.data_dir;
+        fs::create_dir_all(dir).await?;
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("LOCK"))?;
+        lock.try_lock()
+            .context("database directory already in use")?;
+        let mut runs: Vec<Arc<dyn ROTable>> = Vec::new();
+        let mut pending = VecDeque::new();
+        let (manifest, wal, wal_bytes, active) =
+            if let Some(manifest) = ManifestData::load(&options).await? {
+                for &id in &manifest.table_ids {
+                    let table = DiskTable::open(id, dir.clone())
+                        .await
+                        .with_context(|| format!("opening table {id}"))?;
+                    runs.push(Arc::new(table));
+                }
+                let mut crc = manifest.cumulative_crc32;
+                for &id in &manifest.sealed_memtable_ids {
+                    let (entries, end_crc) = Wal::open(dir.join(format!("{id}.wal")), crc).await?;
+                    let mut sealed = Memtable::new(id, options.num_partitions);
+                    sealed.apply(&entries);
+                    let sealed = Arc::new(sealed);
+                    pending.push_back((sealed.clone(), end_crc));
+                    runs.push(sealed);
+                    crc = end_crc;
+                }
+                let id = manifest.active_memtable_id.context("missing active WAL")?;
+                let (wal, entries, bytes) = Wal::resume(
+                    dir.join(format!("{id}.wal")),
+                    crc,
+                    options.wal_fsync_interval_ms,
+                )
+                .await?;
+                let mut active = Memtable::new(id, options.num_partitions);
+                active.apply(&entries);
+                (manifest, wal, bytes, active)
+            } else {
+                let mut files = fs::read_dir(dir).await?;
+                while let Some(file) = files.next_entry().await? {
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    ensure!(
+                        !name.ends_with(".grvl") && (!name.ends_with(".wal") || name == "1.wal"),
+                        "missing manifest for existing database"
+                    );
+                }
+                let id = TableId::from_u64(1);
+                let manifest = ManifestData {
+                    version: 2,
+                    options: options.clone(),
+                    table_ids: Vec::new(),
+                    active_memtable_id: Some(id),
+                    sealed_memtable_ids: Vec::new(),
+                    cumulative_crc32: 0,
+                    next_table_id: 2,
+                };
+                // An interrupted initial creation may leave an empty WAL. Never
+                // overwrite existing records when the manifest is missing.
+                let path = dir.join("1.wal");
+                let wal = if fs::try_exists(&path).await? {
+                    ensure!(
+                        fs::metadata(&path).await?.len() == 8,
+                        "missing manifest for existing WAL"
+                    );
+                    Wal::resume(path, 0, options.wal_fsync_interval_ms).await?.0
+                } else {
+                    Wal::create(path, 0, options.wal_fsync_interval_ms).await?
+                };
+                manifest.publish().await?;
+                (manifest, wal, 0, Memtable::new(id, options.num_partitions))
+            };
+        let db = Self(Arc::new(Inner {
+            writer: Mutex::new(Writer {
+                manifest,
+                wal,
+                wal_bytes,
+                pending,
+                failure: None,
+            }),
+            builder: Mutex::new(()),
+            view: RwLock::new(View {
+                active,
+                runs: Arc::new(runs),
+            }),
+            _lock: lock,
+        }));
+        // Complete interrupted builds before accepting more writes.
+        db.0.drain().await?;
         Ok(db)
     }
 
-    /// Start the background task that listens for completed persistence tasks
-    pub fn start_persistence_listener(
-        &self,
-        mut persistence_rx: mpsc::Receiver<TableId>,
-    ) -> tokio::task::JoinHandle<()> {
-        let memtables = self.memtables.clone();
-        let tables = self.tables.clone();
-        let data_dir = self.options.data_dir.clone();
-        let manifest = self.manifest.clone();
-        let pending_table_builds = self.pending_table_builds.clone();
-        let sealed_crc32s = self.sealed_crc32s.clone();
-
+    /// Sync all prior writes and wait for their publication as immutable tables.
+    pub async fn flush(&self) -> GravelResult<()> {
+        let db = self.0.clone();
         tokio::spawn(async move {
-            while let Some(id) = persistence_rx.recv().await {
-                // Check if this is the next-in-line build (FIFO order)
-                let is_next_in_line = {
-                    let pending_guard = pending_table_builds.read().await;
-                    let front = pending_guard.front();
-                    *front.unwrap() == id
-                };
-
-                // Not next in line, wait for previous builds to complete
-                if !is_next_in_line {
-                    continue;
-                }
-                // Step 1: Get WAL CRC32 from stored map and update manifest
-                // (with manifest lock, internal to manifest)
-                let wal_crc32 = {
-                    let crc32s_guard = sealed_crc32s.read().await;
-                    *crc32s_guard
-                        .get(&id)
-                        .expect(&format!("WAL CRC32 not found for memtable {}", id))
-                };
-
-                // Step 2: Open table (without lock)
-                let gravel_table = match GravelTable::open(id, data_dir.clone()).await {
-                    Ok(table) => table,
-                    Err(e) => panic!("failed to open GravelTable {}: {}", id, e),
-                };
-
-                // TODO: why update manifest twice - let's do a single update
-                if let Err(e) = manifest.commit_table_build(id, wal_crc32).await {
-                    panic!("failed to commit table build to manifest: {}", e);
-                }
-
-                // Step 3: Add table to tables collection (under tables lock)
-                {
-                    let mut tables_guard = tables.write().await;
-                    tables_guard.push_front(Arc::new(gravel_table) as Arc<dyn ROTable>);
-                }
-
-                // Step 4: Remove from pending builds queue (right after adding to tables)
-                {
-                    let mut pending_guard = pending_table_builds.write().await;
-                    pending_guard.pop_front();
-                }
-
-                // Step 5: Remove memtable from sealed memtables collection (under memtables lock)
-                let sealed = {
-                    let mut memtables_guard = memtables.write().await;
-                    match memtables_guard.remove_sealed(id) {
-                        Ok(sealed) => sealed,
-                        Err(e) => panic!("failed to remove sealed memtable {}: {}", id, e),
-                    }
-                };
-
-                // Step 6: Remove CRC32 from map (no longer needed)
-                {
-                    let mut crc32s_guard = sealed_crc32s.write().await;
-                    crc32s_guard.remove(&id);
-                }
-
-                // Step 7: Delete WAL file (without lock, only after manifest is safely written)
-                if let Err(e) = sealed.purge().await {
-                    eprintln!("failed to purge sealed memtable {}: {}", id, e);
+            {
+                let mut writer = db.writer.lock().await;
+                writer.check()?;
+                if writer.wal_bytes > 0 {
+                    let result = writer.seal(&db.view).await;
+                    writer.record(result)?;
                 }
             }
+            db.drain().await
         })
+        .await
+        .map_err(anyhow::Error::from)??;
+        Ok(())
     }
-}
 
-impl DB {
-    /// Get value for (key, ordinal), returning None if not found, tombstone, or expired
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
-        // Single lock acquisition for all memtables (active + sealed)
-        let memtables_guard = self.memtables.read().await;
-
-        // Check active memtable and then sealed memtables
-        if let Some(value) = memtables_guard.active.get(key, ordinal).await? {
-            return Ok(value.data());
-        }
-        for memtable in memtables_guard.sealed.iter() {
-            if let Some(value) = memtable.get(key, ordinal).await? {
+        let runs = {
+            let view = self.0.view.read().await;
+            if let Some(value) = view.active.get(key, ordinal).await? {
                 return Ok(value.data());
             }
-        }
-        drop(memtables_guard);
-
-        // Check gravel tables (newest first)
-        // Tables are Arc<dyn ROTable> so we can clone the VecDeque
-        for table in self.tables.read().await.iter() {
-            if let Some(value) = table.get(key, ordinal).await? {
+            view.runs.clone()
+        };
+        for run in runs.iter().rev() {
+            if let Some(value) = run.get(key, ordinal).await? {
                 return Ok(value.data());
             }
         }
         Ok(None)
     }
 
-    /// Scan entries of a key within ordinal range [o_min, o_max] (both inclusive)
-    /// Returns vector of (ordinal, value) pairs sorted by ordinal
-    /// Tombstones and expired entries are filtered out
-    /// limit: optional maximum number of results to return
+    /// Both endpoints are inclusive. Resolve shadowing before applying the limit.
     pub async fn scan(
         &self,
         key: &Bytes,
-        o_min: u64,
-        o_max: u64,
+        min: u64,
+        max: u64,
         limit: Option<usize>,
     ) -> GravelResult<Vec<(u64, Bytes)>> {
-        // TODO: we should open an iterator on all memtables/tables and then
-        // do a merge operation - only keeping the latest entry for each ordinal
-        // and return as soon as we have limit `present` results
-        let mut all_results: std::collections::BTreeMap<u64, Value> =
-            std::collections::BTreeMap::new();
-
-        // Single lock acquisition for all memtables (active + sealed)
-        let memtables_guard = self.memtables.read().await;
-
-        // Check active memtable (newest first)
-        let active_results = memtables_guard.active.scan(key, o_min, o_max, None).await?;
-        // Newer entries shadow older ones
-        for (ord, value) in active_results {
-            all_results.insert(ord, value);
+        if min > max || limit == Some(0) {
+            return Ok(Vec::new());
         }
-
-        // Check sealed memtables (newest first)
-        for romemtable in memtables_guard.sealed.iter() {
-            let memtable_results = romemtable.scan(key, o_min, o_max, None).await?;
-            // Merge: newer entries shadow older ones (only insert if not already present)
-            for (ord, value) in memtable_results {
-                all_results.entry(ord).or_insert(value);
-            }
-        }
-
-        drop(memtables_guard);
-
-        // Check gravel tables (newest first)
-        // Tables are Arc<dyn ROTable> so we can clone them
-        let tables: Vec<Arc<dyn ROTable>> = {
-            let tables_guard = self.tables.read().await;
-            tables_guard.iter().map(|t| t.clone()).collect()
+        let (mut rows, runs) = {
+            let view = self.0.view.read().await;
+            let active = view.active.scan(key, min, max, None).await?;
+            (BTreeMap::from_iter(active), view.runs.clone())
         };
-
-        for table in tables.iter() {
-            let table_results = table.scan(key, o_min, o_max, None).await?;
-            // Merge: newer entries shadow older ones (only insert if not already present)
-            for (ord, value) in table_results {
-                all_results.entry(ord).or_insert(value);
+        for run in runs.iter().rev() {
+            for (ord, value) in run.scan(key, min, max, None).await? {
+                rows.entry(ord).or_insert(value);
             }
         }
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v)| v.data().map(|b| (k, b)))
+            .take(limit.unwrap_or(usize::MAX))
+            .collect())
+    }
+}
 
-        // Filter out tombstones and expired entries, convert to Bytes
-        let mut filtered_results: Vec<(u64, Bytes)> = Vec::new();
-        for (ord, value) in all_results.into_iter() {
-            if let Some(data) = value.data() {
-                filtered_results.push((ord, data));
-                // Apply limit if specified
-                if let Some(limit) = limit {
-                    if filtered_results.len() >= limit {
-                        break;
-                    }
-                }
-            }
+impl Writer {
+    fn check(&self) -> Result<()> {
+        if let Some(err) = &self.failure {
+            anyhow::bail!("reopen database after persistence failure: {err}");
         }
-
-        Ok(filtered_results)
+        Ok(())
     }
 
-    /// Seal the active memtable and add it to sealed collection.
-    /// Spawns a background task to build the disk table and returns the task handle.
-    /// IMPORTANT: This holds the memtables lock throughout to prevent reads from missing data
-    /// between removal from active and addition to sealed.
-    async fn seal_active_memtable(&self) -> GravelResult<tokio::task::JoinHandle<()>> {
-        // Lock memtables (single lock for active + sealed)
-        let mut memtables_guard = self.memtables.write().await;
-
-        // Flush WAL and get CRC32 before sealing
-        let sealed_wal_crc32 = memtables_guard.active.flush().await?;
-        // Create new active memtable with WAL initialized from sealed WAL's CRC32
-        // Use manifest to generate the next table ID
-        let new_id = self.manifest.incr_table_id().await;
-        let new = Memtable::new(
-            new_id,
-            self.options.data_dir.clone(),
-            self.options.num_partitions,
-            sealed_wal_crc32,
-            self.options.wal_fsync_interval_ms,
-        )
-        .await?;
-        // Replace active memtable and get the old one (moves it out)
-        let old = std::mem::replace(&mut memtables_guard.active, new);
-
-        // Get old memtable ID before sealing (which consumes it)
-        let old_id = old.id();
-
-        // Seal the old memtable (consumes it, returns ROMemtable)
-        // NOTE: memtables_guard is still held here, so no reads are seeing the
-        // old memtable anymore
-        let sealed = old.seal().await?;
-        let sealed = Arc::new(sealed);
-
-        // Add sealed memtable to sealed collection
-        memtables_guard.sealed.push_front(sealed.clone());
-
-        // Now we can drop memtables_guard - any new reads, while won't see
-        // memtable in active, they will see it in sealed.
-        drop(memtables_guard);
-
-        // Update manifest: add sealed memtable ID, update active memtable ID
-        self.manifest.seal_active(old_id, new_id).await;
-
-        // Store CRC32 for this sealed memtable
-        {
-            let mut crc32s_guard = self.sealed_crc32s.write().await;
-            crc32s_guard.insert(old_id, sealed_wal_crc32);
+    // An I/O failure can have an ambiguous outcome (e.g. directory fsync
+    // after rename). Never append another batch based on uncertain state.
+    fn record<T>(&mut self, result: Result<T>) -> Result<T> {
+        if let Err(err) = &result {
+            self.failure = Some(format!("{err:#}"));
         }
+        result
+    }
 
-        // Spawn background task to build disk table (outside the locks)
-        // Memtable ID and table ID are identical
-        let memtable_id = sealed.id();
-        let data_dir = self.options.data_dir.clone();
-        let persistence_tx = self.persistence_tx.clone();
+    async fn seal(&mut self, view: &RwLock<View>) -> Result<()> {
+        let crc = self.wal.flush().await?;
+        let mut next = self.manifest.clone();
+        let old = next.active_memtable_id.context("missing active WAL")?;
+        let options = &next.options;
+        let id = TableId::from_u64(next.next_table_id);
+        let path = options.data_dir.join(format!("{id}.wal"));
+        // If the last process died between creating this WAL and publishing
+        // the new manifest, no writes could have reached it.
+        if fs::try_exists(&path).await? {
+            ensure!(
+                fs::metadata(&path).await?.len() <= 8,
+                "unexpected nonempty future WAL"
+            );
+            fs::remove_file(&path).await?;
+        }
+        let wal = Wal::create(path, crc, options.wal_fsync_interval_ms).await?;
+        next.next_table_id = next
+            .next_table_id
+            .checked_add(1)
+            .context("table IDs exhausted")?;
+        next.active_memtable_id = Some(id);
+        next.sealed_memtable_ids.push(old);
+        next.publish().await?;
+        let mut view = view.write().await;
+        let sealed = Arc::new(std::mem::replace(
+            &mut view.active,
+            Memtable::new(id, options.num_partitions),
+        ));
+        Arc::make_mut(&mut view.runs).push(sealed.clone());
+        self.pending.push_back((sealed, crc));
+        self.wal = wal;
+        self.wal_bytes = 0;
+        self.manifest = next;
+        Ok(())
+    }
+}
 
-        let build_handle = tokio::spawn(async move {
-            match crate::disk::DiskTable::build(data_dir, memtable_id, sealed.as_ref()).await {
-                Ok(()) => {
-                    if let Err(e) = persistence_tx.send(memtable_id).await {
-                        eprintln!("Failed to send persistence result: {}", e);
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "Failed to build DiskTable for ROMemtable {}: {}",
-                        memtable_id.as_u64(),
-                        e
-                    );
-                }
+impl Inner {
+    async fn drain(&self) -> Result<()> {
+        let _builder = self.builder.lock().await;
+        loop {
+            let (sealed, crc, dir) = {
+                let writer = self.writer.lock().await;
+                writer.check()?;
+                let Some((sealed, crc)) = writer.pending.front() else {
+                    return Ok(());
+                };
+                (
+                    sealed.clone(),
+                    *crc,
+                    writer.manifest.options.data_dir.clone(),
+                )
+            };
+            let id = sealed.id;
+            let result = async {
+                DiskTable::build(dir.clone(), id, &sealed).await?;
+                DiskTable::open(id, dir.clone()).await
             }
-        });
-
-        Ok(build_handle)
+            .await;
+            let mut writer = self.writer.lock().await;
+            writer.check()?;
+            let disk = writer.record(result)?;
+            // Writes may have rotated more WALs during the build. Start from
+            // the current manifest, never the one at build start.
+            let mut next = writer.manifest.clone();
+            let slot = next.table_ids.len();
+            next.table_ids.push(id);
+            next.sealed_memtable_ids.remove(0);
+            next.cumulative_crc32 = crc;
+            writer.record(next.publish().await)?;
+            Arc::make_mut(&mut self.view.write().await.runs)[slot] = Arc::new(disk);
+            writer.manifest = next;
+            writer.pending.pop_front();
+            drop(writer);
+            // No reachable manifest needs this log anymore.
+            if let Err(err) = fs::remove_file(dir.join(format!("{id}.wal"))).await {
+                eprintln!("failed to remove obsolete WAL {id}: {err}");
+            }
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl Table for DB {
     fn id(&self) -> TableId {
-        // DB doesn't have an ID - return a dummy value
-        // This is only needed because Table trait requires it
-        // TODO: db shoudln't have an ID
         TableId::from_u64(0)
     }
 
-    async fn update(&self, batch: crate::table::WriteBatch) -> GravelResult<()> {
+    async fn update(&self, batch: WriteBatch) -> GravelResult<()> {
         if batch.is_empty() {
             return Ok(());
         }
-
-        // Check throttling and calculate size - single lock acquisition
-        let (should_throttle, current_size) = {
-            let memtables_guard = self.memtables.read().await;
-            let open_memtables = 1 + memtables_guard.sealed.len(); // 1 for active
-            let should_throttle = open_memtables >= self.options.max_memtables;
-            let current_size = memtables_guard.active.size().await;
-            (should_throttle, current_size)
-        };
-
-        if should_throttle {
-            return Err(GravelError::WritesThrottled {
-                max_memtables: self.options.max_memtables,
-            });
-        }
-
-        let max_size = self.options.max_memtable_size;
-        let batch_size: u64 = batch
-            .entries()
-            .iter()
-            .map(|(key, _, value)| key.len() as u64 + 8 + value.size())
-            .sum();
-        let new_size = current_size + batch_size;
-
-        // Apply batch to active memtable
-        {
-            let memtables_guard = self.memtables.write().await;
-            memtables_guard.active.update(batch).await?;
-        }
-
-        if new_size > max_size {
-            // Seal the memtable and spawn background build task
-            let build_handle = self.seal_active_memtable().await?;
-
-            // Track the build handle for cancellation
-            {
-                let mut handles_guard = self.build_handles.write().await;
-                handles_guard.push(build_handle);
+        for (key, _, value) in batch.entries() {
+            if key.len() > u16::MAX as usize || value.size() > u32::MAX as u64 {
+                return Err(anyhow::anyhow!("entry exceeds table format limits").into());
             }
         }
-
-        Ok(())
+        let db = self.0.clone();
+        // Once submitted, a caller dropping its future cannot strand a partial
+        // WAL append or a half-applied rotation in a still-live database.
+        tokio::spawn(async move {
+            let mut writer = db.writer.lock().await;
+            writer.check()?;
+            let opts = &writer.manifest.options;
+            if writer.pending.len() + 1 >= opts.max_memtables {
+                return Err(GravelError::WritesThrottled {
+                    max_memtables: opts.max_memtables,
+                });
+            }
+            let threshold = opts.max_memtable_size;
+            let result = writer.wal.write_batch(&batch).await;
+            let bytes = writer.record(result)?;
+            writer.wal_bytes += bytes;
+            db.view.write().await.active.apply(batch.entries());
+            if writer.wal_bytes >= threshold {
+                let result = writer.seal(&db.view).await;
+                writer.record(result)?;
+                if writer.pending.len() == 1 {
+                    let worker = db.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = worker.drain().await {
+                            eprintln!("Gravel flush failed: {err:#}");
+                        }
+                    });
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(anyhow::Error::from)?
     }
 }

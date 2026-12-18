@@ -8,19 +8,58 @@ Immutable tables group records by key hash, key and ordinal. A compact
 Elias–Fano index locates groups. Fingerprints filter candidates before
 Gravel reads a compressed group and checks the full key and ordinal.
 
-## Status
+## Persistence
 
-The immutable table reader and writer, ordinal scans, write-ahead log and
-manifest have component tests. Database flush and recovery are incomplete.
-In particular, the database still opens a legacy table format while the
-flush path writes separate data and index files. **Use disposable data only.**
+Open a dedicated local directory once and share the database with
+`Arc<DB>`. Gravel takes an exclusive file lock. For a clean handoff, stop
+writers, await `db.flush()` and drop the last handle. A background build
+can retain the lock until it finishes.
+
+```rust
+use gravel::{DB, DBOptions, Table, WriteBatch};
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+let dir = tempfile::tempdir()?;
+let mut opts = DBOptions::new(dir.path().to_owned(), 4, 8 << 20, 64);
+opts.wal_fsync_interval_ms = None;
+let db = DB::open(opts.clone()).await?;
+let mut batch = WriteBatch::new();
+batch.set("book".into(), 42, "page".into(), None);
+db.update(batch).await?;
+db.flush().await?;
+drop(db);
+
+let reopened = DB::open(opts).await?;
+assert_eq!(reopened.get(&"book".into(), 42).await?, Some("page".into()));
+# Ok(())
+# }
+```
+
+- Each batch is one checksummed write-ahead log (WAL) frame. The default
+  sync interval is one second. Recent writes can be lost on power failure.
+  Set `wal_fsync_interval_ms` to `None` to sync each batch before returning.
+- At the configured WAL byte threshold, Gravel switches to a fresh log.
+  The old log stays readable while a background worker builds a table.
+  It syncs the index and data files, replaces the manifest atomically and
+  then retires the old WAL. Directory sync is implemented on Unix.
+- Opening the database replays the active WAL and completes pending builds.
+  An incomplete final frame in the active log is discarded. A bad checksum,
+  a short sealed log or a missing referenced file is an error.
+- Retry `WritesThrottled` after a flush. A cancelled request or an I/O
+  failure may have committed. Reopen after a persistence error and check
+  the result before retrying.
+
+**Experimental format v2.** Start with a fresh directory. There is no
+migration from the original prototype. Keep the partition count fixed.
+Use disposable data until the format stabilizes. Tables accumulate until
+compaction is implemented.
 
 The [design notes](src/DESIGN.md) describe both existing components and
 planned work, including linking and physical compaction.
 
 ## Development
 
-Use stable Rust with edition 2024 support, rustfmt and a C compiler for
+Use Rust 1.89 or later, rustfmt and a C compiler for
 Zstandard. Run from the repository root.
 
 ```sh

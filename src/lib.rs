@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod db;
 mod disk;
 mod ef;
@@ -12,6 +14,7 @@ mod table;
 mod utils;
 
 pub use db::DB;
+pub use disk::DiskTable as GravelTable;
 pub use error::{GravelError, GravelResult};
 pub use options::DBOptions;
-pub use table::{GravelTable, ROTable, Table, TableId, Value, WriteBatch};
+pub use table::{ROTable, Table, TableId, Value, WriteBatch};

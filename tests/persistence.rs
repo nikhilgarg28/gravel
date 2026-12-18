@@ -1,0 +1,321 @@
+use bytes::Bytes;
+use gravel::{DB, DBOptions, Table, WriteBatch};
+use tempfile::TempDir;
+
+fn options(dir: &TempDir) -> DBOptions {
+    let mut options = DBOptions::new(dir.path().to_owned(), 4, 1 << 20, 4);
+    options.wal_fsync_interval_ms = None;
+    options
+}
+
+fn batch(key: &'static str, value: &'static str) -> WriteBatch {
+    let mut batch = WriteBatch::new();
+    batch.set(key.into(), 1, value.into(), None);
+    batch
+}
+
+#[tokio::test]
+async fn active_wal_survives_reopen_and_more_writes() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    for (previous, current) in [
+        (None, "first"),
+        (Some("first"), "second"),
+        (Some("second"), "third"),
+    ] {
+        let db = DB::open(opts.clone()).await.unwrap();
+        assert_eq!(
+            db.get(&Bytes::from("key"), 1).await.unwrap(),
+            previous.map(Bytes::from)
+        );
+        db.update(batch("key", current)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn threshold_flush_reopens_the_real_disk_table() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = options(&dir);
+    opts.max_memtable_size = 1;
+    let db = DB::open(opts.clone()).await.unwrap();
+    db.update(batch("key", "value")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while dir.path().join("1.wal").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("flush never retired the sealed WAL");
+    drop(db);
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(
+        db.get(&"key".into(), 1).await.unwrap(),
+        Some("value".into())
+    );
+}
+
+#[tokio::test]
+async fn incomplete_final_batch_is_discarded_and_replaced() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let path = dir.path().join("1.wal");
+    let db = DB::open(opts.clone()).await.unwrap();
+    db.update(batch("key", "first")).await.unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    let mut next = batch("key", "second");
+    next.set("other".into(), 1, "extra".into(), None);
+    db.update(next).await.unwrap();
+    drop(db);
+    let full = std::fs::read(&path).unwrap();
+    for end in [
+        len as usize + 1,
+        len as usize + 16,
+        full.len() - 5,
+        full.len() - 1,
+    ] {
+        std::fs::write(&path, &full[..end]).unwrap();
+        let db = DB::open(opts.clone()).await.unwrap();
+        assert_eq!(
+            db.get(&"key".into(), 1).await.unwrap(),
+            Some("first".into())
+        );
+        assert_eq!(db.get(&"other".into(), 1).await.unwrap(), None);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
+        db.update(batch("key", "third")).await.unwrap();
+    }
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(
+        db.get(&"key".into(), 1).await.unwrap(),
+        Some("third".into())
+    );
+}
+
+#[tokio::test]
+async fn complete_corrupt_batch_fails_without_truncating() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    let mut writes = batch("a", "saved");
+    writes.set("b".into(), 2, "also saved".into(), None);
+    db.update(writes).await.unwrap();
+    db.update(batch("c", "next")).await.unwrap();
+    drop(db);
+    let path = dir.path().join("1.wal");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes.windows(5).position(|w| w == b"saved").unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let err = DB::open(opts).await.err().unwrap();
+    assert!(err.to_string().contains("checksum"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn newest_values_and_deletions_shadow_older_runs() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = options(&dir);
+    opts.wal_fsync_interval_ms = Some(50);
+    let db = DB::open(opts.clone()).await.unwrap();
+    let key = Bytes::from("k");
+    let mut first = WriteBatch::new();
+    for i in 0..100 {
+        first.set(key.clone(), i, "older".into(), None);
+    }
+    db.update(first).await.unwrap();
+    db.flush().await.unwrap();
+    let mut next = WriteBatch::new();
+    next.delete(key.clone(), 0);
+    next.set(key.clone(), 1, "expired".into(), Some(0));
+    next.set(key.clone(), 2, "duplicate".into(), None);
+    next.set(key.clone(), 2, Bytes::new(), None);
+    next.set(key.clone(), u64::MAX, "max".into(), None);
+    db.update(next).await.unwrap();
+    db.flush().await.unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(db.get(&key, 0).await.unwrap(), None);
+    assert_eq!(db.get(&key, 1).await.unwrap(), None);
+    assert_eq!(db.get(&key, u64::MAX).await.unwrap(), Some("max".into()));
+    assert_eq!(
+        db.scan(&key, 0, 100, Some(2)).await.unwrap(),
+        vec![(2, Bytes::new()), (3, "older".into())]
+    );
+    assert!(db.scan(&key, 0, 4, Some(0)).await.unwrap().is_empty());
+    assert!(db.scan(&key, 9, 3, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn directory_lock_and_partition_count_are_enforced() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    assert!(DB::open(opts.clone()).await.is_err());
+    drop(db);
+    let mut changed = opts.clone();
+    changed.num_partitions *= 2;
+    assert!(DB::open(changed).await.is_err());
+    DB::open(opts).await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_retries_a_failed_build_before_retiring_its_log() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    db.update(batch("k", "kept")).await.unwrap();
+    // A file in place of the staging directory forces a real I/O failure
+    // after the rotation manifest has been published.
+    let tmp = dir.path().join("tmp");
+    std::fs::write(&tmp, b"obstruction").unwrap();
+    assert!(db.flush().await.is_err());
+    assert!(dir.path().join("1.wal").exists());
+    assert!(db.update(batch("k", "rejected")).await.is_err());
+    drop(db);
+    std::fs::remove_file(tmp).unwrap();
+    let db = DB::open(opts.clone()).await.unwrap();
+    assert!(!dir.path().join("1.wal").exists());
+    assert_eq!(db.get(&"k".into(), 1).await.unwrap(), Some("kept".into()));
+    db.update(batch("k", "next")).await.unwrap();
+    drop(db);
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(db.get(&"k".into(), 1).await.unwrap(), Some("next".into()));
+}
+
+#[tokio::test]
+async fn referenced_files_are_never_silently_skipped() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    db.update(batch("k", "committed")).await.unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+    for name in ["1.index.grvl", "1.data.grvl", "2.wal", "manifest"] {
+        let path = dir.path().join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(
+            DB::open(opts.clone()).await.is_err(),
+            "accepted truncated {name}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            DB::open(opts.clone()).await.is_err(),
+            "accepted missing {name}"
+        );
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    let path = dir.path().join("1.data.grvl");
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    let db = DB::open(opts).await.unwrap();
+    assert!(db.get(&"k".into(), 1).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_reads_and_multiple_rotations() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = options(&dir);
+    opts.max_memtable_size = 1;
+    opts.max_memtables = 16;
+    let db = std::sync::Arc::new(DB::open(opts.clone()).await.unwrap());
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..8u64 {
+        let db = db.clone();
+        tasks.spawn(async move {
+            let mut writes = WriteBatch::new();
+            for j in 0..100 {
+                writes.set("k".into(), i * 100 + j, format!("{i}:{j}").into(), None);
+            }
+            db.update(writes).await.unwrap();
+        });
+    }
+    while let Some(r) = tasks.join_next().await {
+        r.unwrap();
+    }
+    db.flush().await.unwrap();
+    drop(db);
+    let db = std::sync::Arc::new(DB::open(opts).await.unwrap());
+    for i in 0..8u64 {
+        let db = db.clone();
+        tasks.spawn(async move {
+            for j in (0..100).step_by(13) {
+                assert_eq!(
+                    db.get(&"k".into(), i * 100 + j).await.unwrap(),
+                    Some(format!("{i}:{j}").into())
+                );
+            }
+        });
+    }
+    while let Some(r) = tasks.join_next().await {
+        r.unwrap();
+    }
+    assert_eq!(
+        db.scan(&"k".into(), 0, u64::MAX, None).await.unwrap().len(),
+        800
+    );
+}
+
+#[tokio::test]
+async fn process_exit_without_drop() {
+    const CHILD: &str = "GRAVEL_RECOVERY_CHILD";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let mut opts = DBOptions::new(dir.into(), 4, 1 << 20, 4);
+        opts.wal_fsync_interval_ms = None;
+        let db = DB::open(opts).await.unwrap();
+        db.update(batch("disk", "first")).await.unwrap();
+        db.flush().await.unwrap();
+        db.update(batch("wal", "second")).await.unwrap();
+        std::process::exit(0);
+    }
+    let dir = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "process_exit_without_drop"])
+        .env(CHILD, dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let db = DB::open(options(&dir)).await.unwrap();
+    for (key, value) in [("disk", "first"), ("wal", "second")] {
+        assert_eq!(db.get(&key.into(), 1).await.unwrap(), Some(value.into()));
+    }
+}
+
+#[tokio::test]
+async fn short_sealed_log_is_preserved_for_diagnosis() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    db.update(batch("k", "record")).await.unwrap();
+    std::fs::write(dir.path().join("tmp"), b"block table build").unwrap();
+    assert!(db.flush().await.is_err());
+    drop(db);
+    std::fs::remove_file(dir.path().join("tmp")).unwrap();
+    let wal = dir.path().join("1.wal");
+    let bytes = std::fs::read(&wal).unwrap();
+    let short = &bytes[..bytes.len() - 1];
+    std::fs::write(&wal, short).unwrap();
+    assert!(DB::open(opts.clone()).await.is_err());
+    assert_eq!(std::fs::read(&wal).unwrap(), short);
+    std::fs::write(&wal, bytes).unwrap();
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(db.get(&"k".into(), 1).await.unwrap(), Some("record".into()));
+}
+
+#[tokio::test]
+async fn invalid_record_rejects_entire_batch_without_poisoning_writer() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    let mut writes = batch("key", "bad");
+    writes.delete(vec![0u8; 65536].into(), 2);
+    assert!(db.update(writes).await.is_err());
+    assert!(db.get(&"key".into(), 1).await.unwrap().is_none());
+    db.update(batch("other", "ok")).await.unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+    let db = DB::open(opts).await.unwrap();
+    assert!(db.get(&"key".into(), 1).await.unwrap().is_none());
+    assert_eq!(db.get(&"other".into(), 1).await.unwrap(), Some("ok".into()));
+}

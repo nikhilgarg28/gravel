@@ -11,10 +11,12 @@ use std::thread;
 use tokio::fs;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+mod wake;
+
 const FOREGROUND: u8 = 0;
 const BACKGROUND: u8 = 1;
 thread_local! {
-    static OWNER: RefCell<Weak<Executor<u8>>> = RefCell::default();
+    static OWNER: RefCell<Option<(Weak<Executor<u8>>,wake::Sender)>> = const {RefCell::new(None)};
 }
 
 // DB also works standalone on a normal Tokio runtime. Within a worker, put
@@ -26,8 +28,17 @@ pub(crate) fn background<T: Send + 'static>(
     let task = async move {
         let _ = tx.send(job.await);
     };
-    if let Some(executor) = OWNER.with(|e| e.borrow().upgrade()) {
-        drop(executor.queue(BACKGROUND).unwrap().spawn(task));
+    if let Some((executor, remote)) = OWNER.with(|e| {
+        let borrowed = e.borrow();
+        let (weak, remote) = borrowed.as_ref()?;
+        Some((weak.upgrade()?, remote.clone()))
+    }) {
+        drop(
+            executor
+                .queue(BACKGROUND)
+                .unwrap()
+                .spawn(wake::local(task, remote)),
+        );
     } else {
         tokio::spawn(task);
     }
@@ -376,7 +387,8 @@ async fn serve(
         .with_enable_lifo(false)
         .build()
         .map_err(anyhow::Error::msg)?;
-    OWNER.with(|slot| *slot.borrow_mut() = Rc::downgrade(&executor));
+    let remote = wake::relay();
+    OWNER.with(|slot| *slot.borrow_mut() = Some((Rc::downgrade(&executor), remote.clone())));
     let foreground = executor.queue(FOREGROUND).unwrap();
     let permits = Arc::new(Semaphore::new(options.queue_depth));
     let config = |shard: usize| {
@@ -436,19 +448,25 @@ async fn serve(
                     }
                     let permit = permits.clone().acquire_owned().await?;
                     let db = db.clone();
-                    drop(foreground.spawn(async move {
-                        let _permit = permit;
-                        let _ = tx.send(db.get_hashed(&key, hash, ordinal).await);
-                    }));
+                    drop(foreground.spawn(wake::local(
+                        async move {
+                            let _permit = permit;
+                            let _ = tx.send(db.get_hashed(&key, hash, ordinal).await);
+                        },
+                        remote.clone(),
+                    )));
                     continue;
                 }
                 let permit = permits.clone().acquire_owned().await?;
                 if let Request::Many(points, tx) = op {
                     let snapshot = shards.clone();
-                    drop(foreground.spawn(async move {
-                        let _permit = permit;
-                        let _ = tx.send(read_many(&snapshot, points).await);
-                    }));
+                    drop(foreground.spawn(wake::local(
+                        async move {
+                            let _permit = permit;
+                            let _ = tx.send(read_many(&snapshot, points).await);
+                        },
+                        remote.clone(),
+                    )));
                     continue;
                 }
                 if shards[slot].is_none() {
@@ -476,23 +494,26 @@ async fn serve(
                     }
                 }
                 let db = shards[slot].as_ref().unwrap().clone();
-                drop(foreground.spawn(async move {
-                    let _permit = permit;
-                    match op {
-                        Request::Stats(tx) => {
-                            let _ = tx.send(Ok(db.run_stats().await));
+                drop(foreground.spawn(wake::local(
+                    async move {
+                        let _permit = permit;
+                        match op {
+                            Request::Stats(tx) => {
+                                let _ = tx.send(Ok(db.run_stats().await));
+                            }
+                            Request::Scan(k, min, max, limit, tx) => {
+                                let _ = tx.send(db.scan(&k, min, max, limit).await);
+                            }
+                            Request::Update(b, tx) => {
+                                let _ = tx.send(db.update(b).await);
+                            }
+                            Request::Many(..) | Request::Get(..) | Request::Maintain { .. } => {
+                                unreachable!()
+                            }
                         }
-                        Request::Scan(k, min, max, limit, tx) => {
-                            let _ = tx.send(db.scan(&k, min, max, limit).await);
-                        }
-                        Request::Update(b, tx) => {
-                            let _ = tx.send(db.update(b).await);
-                        }
-                        Request::Many(..) | Request::Get(..) | Request::Maintain { .. } => {
-                            unreachable!()
-                        }
-                    }
-                }));
+                    },
+                    remote.clone(),
+                )));
             }
         })
         .await

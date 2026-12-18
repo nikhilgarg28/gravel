@@ -60,7 +60,15 @@ impl ShardOptions {
 }
 
 type Reply<T> = oneshot::Sender<GravelResult<T>>;
+struct Point {
+    slot: usize,
+    index: usize,
+    key: Bytes,
+    ordinal: u64,
+}
+type Matches = Vec<(usize, Option<Bytes>)>;
 enum Request {
+    Many(Vec<Point>, Reply<Matches>),
     Get(Bytes, u64, Reply<Option<Bytes>>),
     Scan(Bytes, u64, u64, Option<usize>, Reply<Vec<(u64, Bytes)>>),
     Update(WriteBatch, Reply<()>),
@@ -188,6 +196,42 @@ impl ShardedDB {
             Request::Get(key.clone(), ordinal, tx)
         })
         .await
+    }
+
+    /// Scatter independent point reads in one message per participating worker.
+    /// Preserves input order and duplicates. Does not promise a shared snapshot.
+    pub async fn get_many(&self, points: &[(Bytes, u64)]) -> GravelResult<Vec<Option<Bytes>>> {
+        let n = self.workers.len();
+        let mut groups: Vec<Vec<Point>> = (0..n).map(|_| Vec::new()).collect();
+        for (index, (key, ordinal)) in points.iter().enumerate() {
+            let shard = self.shard_for(key);
+            groups[shard % n].push(Point {
+                slot: shard / n,
+                index,
+                key: key.clone(),
+                ordinal: *ordinal,
+            });
+        }
+        let mut replies = Vec::new();
+        for (worker, group) in self.workers.iter().zip(groups) {
+            if group.is_empty() {
+                continue;
+            }
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send((0, Request::Many(group, tx)))
+                .await
+                .map_err(|_| anyhow::anyhow!("shard worker stopped"))?;
+            replies.push(rx);
+        }
+        let mut values = vec![None; points.len()];
+        for rx in replies {
+            for (index, v) in rx.await.context("batch read cancelled")?? {
+                values[index] = v;
+            }
+        }
+        Ok(values)
     }
 
     pub async fn scan(
@@ -319,6 +363,17 @@ async fn serve(
                     Some(other) => other,
                 };
                 let permit = permits.clone().acquire_owned().await?;
+                if let Request::Many(points, tx) = op {
+                    let work: Vec<_> = points
+                        .into_iter()
+                        .map(|p| (shards[p.slot].clone(), p))
+                        .collect();
+                    drop(foreground.spawn(async move {
+                        let _permit = permit;
+                        let _ = tx.send(read_many(work).await);
+                    }));
+                    continue;
+                }
                 let slot = &mut shards[shard / options.workers];
                 if slot.is_none() {
                     match op {
@@ -339,7 +394,7 @@ async fn serve(
                                 continue;
                             }
                         },
-                        Request::Flush(_) => unreachable!(),
+                        Request::Many(..) | Request::Flush(_) => unreachable!(),
                     }
                 }
                 let db = slot.as_ref().unwrap().clone();
@@ -355,10 +410,25 @@ async fn serve(
                         Request::Update(b, tx) => {
                             let _ = tx.send(db.update(b).await);
                         }
-                        Request::Flush(_) => unreachable!(),
+                        Request::Many(..) | Request::Flush(_) => unreachable!(),
                     }
                 }));
             }
         })
         .await
+}
+
+async fn read_many(work: Vec<(Option<Rc<DB>>, Point)>) -> GravelResult<Matches> {
+    let mut out = Vec::with_capacity(work.len());
+    for (db, p) in work {
+        let value = match db {
+            Some(db) => db.get(&p.key, p.ordinal).await?,
+            None => None,
+        };
+        out.push((p.index, value));
+        if out.len() % 64 == 0 {
+            clockworker::yield_maybe().await;
+        }
+    }
+    Ok(out)
 }

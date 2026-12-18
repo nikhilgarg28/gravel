@@ -454,3 +454,65 @@ async fn planner_uses_an_eligible_suffix_when_first_window_is_too_large() {
     );
     assert_eq!(db.scan(&"a".into(), 0, 3, None).await.unwrap().len(), 4);
 }
+
+#[tokio::test]
+async fn old_filters_merge_with_new_counts_and_detect_corruption_beyond_first_chunk() {
+    use gravel::ResidentIndex;
+    let dir = TempDir::new().unwrap();
+    let mut opts = config(&dir, 2);
+    opts.num_partitions = 1;
+    opts.max_memtable_size = 4 << 20;
+    opts.compaction = Compaction::Manual;
+    let db = DB::open(opts.clone()).await.unwrap();
+    // Enough groups to cross both the 4 KiB page and 64 KiB checksum boundaries.
+    let mut batch = WriteBatch::new();
+    for key in 0..32_000u64 {
+        batch.set(Bytes::from(key.to_string()), 0, "original".into(), None);
+    }
+    db.update(batch).await.unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+
+    let path = dir.path().join("1.index.grvl");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let footer = bytes.len() - 76;
+    assert!(footer > 65536);
+    // Strip the optional distinct hash count as on earlier v2 runs.
+    bytes[footer + 28..footer + 40].fill(0);
+    let crc_at = bytes.len() - 4;
+    let crc = crc32fast::hash(&bytes[..crc_at]);
+    bytes[crc_at..].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    let db = DB::open(opts.clone()).await.unwrap();
+    let mut changes = WriteBatch::new();
+    changes.set("1".into(), 0, "replacement".into(), None);
+    changes.delete("2".into(), 0);
+    db.update(changes).await.unwrap();
+    db.compact().await.unwrap();
+    let runs = db.run_stats().await;
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].index, ResidentIndex::Offsets);
+    drop(db);
+
+    let db = DB::open(opts.clone()).await.unwrap();
+    for (key, expected) in [
+        ("1", Some("replacement")),
+        ("2", None),
+        ("31999", Some("original")),
+    ] {
+        assert_eq!(
+            db.get(&key.into(), 0).await.unwrap(),
+            expected.map(Bytes::from)
+        );
+    }
+    drop(db);
+    let path = dir.path().join(format!("{}.index.grvl", runs[0].id));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[65536 + 10] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    let error = DB::open(opts).await.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("index checksum mismatch"),
+        "{error:#}"
+    );
+}

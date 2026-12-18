@@ -58,8 +58,10 @@ has additional requirements. The following are proposed release gates.
   shared across shards, and an explicit limit on outstanding merge debt.
   Today a job larger than the ceiling stays queued as separate files.
   Splitting must preserve ordinal scans, marker visibility and atomic
-  publication. Budget memory for the output filter, the current partition
-  index and the temporary full index read during open, even in paged mode.
+  publication. Budget for input and output indexes, the output filter,
+  the largest partition's signatures and encoding, concurrent relinking,
+  and the largest decoded group per input. Manual compaction has unbounded
+  fan-in. Open validates all index bytes in chunks in every mode.
 - Specify the acknowledgement contract. The default one-second periodic
   WAL sync permits recent data loss on power failure. Setting
   `wal_fsync_interval_ms = None` syncs before acknowledgement. Validate

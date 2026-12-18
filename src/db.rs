@@ -37,6 +37,18 @@ struct View {
     runs: Arc<Runs>,
 }
 
+impl View {
+    // A tombstone or expired value is still a definitive answer.
+    fn memory(&self, key: &Bytes, hash: u64, ordinal: u64) -> Option<crate::Value> {
+        self.active.lookup(key, hash, ordinal).or_else(|| {
+            self.sealed
+                .iter()
+                .rev()
+                .find_map(|m| m.lookup(key, hash, ordinal))
+        })
+    }
+}
+
 impl DB {
     pub(crate) fn validate(options: &DBOptions) -> Result<()> {
         ensure!(
@@ -233,22 +245,40 @@ impl DB {
     }
 
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
-        let hash = crate::utils::hash(key);
-        let (sealed, runs) = {
-            let view = self.0.view.read().await;
-            if let Some(value) = view.active.lookup(key, hash, ordinal) {
-                return Ok(value.data());
-            }
-            (view.sealed.clone(), view.runs.clone())
-        };
-        for run in sealed.iter().rev() {
-            if let Some(value) = run.lookup(key, hash, ordinal) {
-                return Ok(value.data());
-            }
+        self.get_hashed(key, crate::utils::hash(key), ordinal).await
+    }
+
+    // A completed lookup (including a miss) needs no task, semaphore permit
+    // or file access. A busy lock or possible disk match uses the async path.
+    pub(crate) fn try_resident(
+        &self,
+        key: &Bytes,
+        hash: u64,
+        ordinal: u64,
+    ) -> Option<Option<Bytes>> {
+        let view = self.0.view.try_read().ok()?;
+        if let Some(v) = view.memory(key, hash, ordinal) {
+            return Some(v.into_data());
         }
+        view.runs.candidates(hash).next().is_none().then_some(None)
+    }
+
+    pub(crate) async fn get_hashed(
+        &self,
+        key: &Bytes,
+        hash: u64,
+        ordinal: u64,
+    ) -> GravelResult<Option<Bytes>> {
+        let runs = {
+            let view = self.0.view.read().await;
+            if let Some(v) = view.memory(key, hash, ordinal) {
+                return Ok(v.into_data());
+            }
+            view.runs.clone()
+        };
         for run in runs.candidates(hash) {
             if let Some(value) = run.lookup(key, hash, ordinal).await? {
-                return Ok(value.data());
+                return Ok(value.into_data());
             }
         }
         Ok(None)

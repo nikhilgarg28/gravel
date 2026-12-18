@@ -51,7 +51,8 @@ cache.close().await?;
   executor over a single-thread Tokio runtime. Foreground requests and
   background builds have weights 8 and 1. The default queue holds 128
   messages per worker with up to 128 more in flight. Sending waits for
-  space. The positional backend uses up to four blocking helpers per owner.
+  space. Cross-thread I/O wakeups return through the owner’s Tokio driver
+  before entering Clockworker. The positional backend uses up to four blocking helpers per owner.
 - **Batching.** `get_many` sends one message per participating worker.
   It preserves order, duplicates and misses. Reads within a message run
   sequentially and can observe different versions. A `WriteBatch` must
@@ -95,19 +96,83 @@ reopen. New files still include them. The [benchmarks](benches/README.md)
 include [filter costs](benches/routing.md) and a
 [worker scaling and read profile](benches/scaling.md).
 
-By default there is no automatic physical compaction. For a store without
-FIFO eviction, `db.compact().await?` merges each shard's runs and active
-writes into a single table. Newer values win and obsolete tombstones and
-expired values are discarded. The operation seals a WAL before the rewrite,
-then publishes a replacement manifest before removing inputs. A sharded
-compaction is a barrier per worker. Schedule it during quiet periods.
+## Automatic incremental compaction
 
-Compaction needs room for the replacement alongside the inputs, memory for
-the largest decoded partition and a hash per distinct output key. The v2
-table format uses 32-bit offsets. Keep each shard's compressed live data
-and index individually below 4 GiB if you intend to compact. FIFO caches
-use eviction instead and reject compaction on initialized shards.
-See [deployment requirements](PRODUCTION.md) for the remaining work.
+For retained data the default is size-tiered compaction. A run consists of
+an immutable data file and its index. Each new flush creates a level-zero
+run. Eight consecutive runs of the same level merge into one run at the
+next level. With a 1 MiB WAL threshold, the approximate targets before
+compression and deduplication are 1, 8, 64 and 512 MiB. These are **soft
+targets**. Rotation happens between batches, explicit flushes create small
+runs and overwrites can shrink a merge.
+
+```rust
+use gravel::{Compaction, DBOptions, IndexResidency};
+# let dir = tempfile::tempdir().unwrap();
+let mut options = DBOptions::new(dir.path().to_owned(), 4, 1 << 20, 16);
+options.compaction = Compaction::Tiered {
+    fan_in: 8,
+    max_input_bytes: 512 << 20,
+};
+options.index_residency = IndexResidency::Paged { min_level: 2 };
+# assert!(options.cache_limits.is_none());
+```
+
+- Set `fan_in` to 2–64. It controls both the merge count and the nominal
+  size multiplier. Each automatic job is also limited by the **sum of
+  uncompressed row bytes** in its inputs. The maximum allowed ceiling is
+  2 GiB. If no complete window fits, those files stay separate. The ceiling
+  bounds work per job. A shard can still accumulate terminal runs. There
+  is no automatic output splitting.
+- Background builds prioritize a pending flush between promotions.
+  Readers pin the old run list while the replacement is built. The merge
+  streams sorted groups, keeping one input group per file plus the output
+  batch, index construction buffers and hashes for the output filter.
+  Tombstones and expired rows must still hide any data in older runs.
+  The oldest prefix can safely discard those markers.
+- Opening a shard finishes pending builds and eligible cascades before
+  returning. `flush()` also waits for eligible promotions. Normal writes
+  can proceed during a build until the memtable limit applies. Budget for
+  the output alongside its inputs and for files still pinned by readers.
+- Use `Compaction::Manual` to suppress automatic merges. Explicit
+  `compact()` rewrites the entire shard into one run one tier above its
+  highest input level, bypassing the automatic size ceiling. Each output
+  data file and index must fit in 32-bit offsets. Sharded `flush()` and
+  `compact()` drain prior work and pause dispatch per owner.
+- `cache_limits` takes precedence. FIFO eviction never promotes runs and
+  rejects explicit compaction on initialized shards. A merge would change
+  which live keys retire together.
+
+## Index residency
+
+Choose `DBOptions::index_residency` on open. The setting applies to all
+existing and newly built runs at or above `min_level`. Zero includes fresh
+flushes. Lower levels always retain full groups. All modes keep the
+Elias–Fano directory in memory and honor `link_runs`.
+
+| Mode | What stays resident | Cost of a point probe after Bloom filtering |
+| --- | --- | --- |
+| `Full` (default) | 64-byte fingerprint groups | Fingerprint matches proceed to data |
+| `Offsets { min_level }` | Four-byte data offsets plus partition boundaries | Exact predecessor, then a data lookup even on many misses |
+| `Paged { min_level }` | Page checksums and boundary metadata | Exact predecessor, then a checksummed index read of up to 4 KiB before fingerprint filtering |
+
+Offsets work well for dense point hits. For sparse ordinals, an existing
+key passes the Bloom filter even when an ordinal is absent. Paged mode can
+reject such probes before decompression. Pages use positional I/O or the
+selected Linux ring and may be served by the OS cache. A scan or merge
+reuses the current page. Each paged run retains one extra file descriptor.
+Index offsets in v2 are not necessarily page aligned. Open still reads and
+validates the whole index before dropping cold groups, so peak startup
+memory exceeds the retained heap.
+
+Inspect `db.run_stats().await` or `sharded.run_stats(shard).await?` for
+the oldest-to-newest level sequence, file and row sizes, actual residency
+and group heap capacity. The group capacity in bytes excludes filters,
+Elias–Fano directories, page cache and decoded values. A legacy run with
+a short interior group falls back to full residency in offsets mode.
+
+See [the benchmark report](benches/tiers.md) and
+[remaining deployment work](PRODUCTION.md).
 
 ## Standalone storage and persistence
 
@@ -150,8 +215,13 @@ assert_eq!(reopened.get(&"book".into(), 42).await?, Some("page".into()));
   failure may have committed. Reopen after a persistence error and check
   the result before retrying.
 
-**Experimental format v2.** Start with a fresh directory. There is no
-migration from the original prototype. Keep the partition count fixed.
+**Experimental format.** v2 manifests remain readable. The first tiered
+replacement upgrades the manifest to v3 because file IDs no longer imply
+visibility order. Older binaries reject v3. Back up before upgrading.
+The WAL and immutable file formats remain v2. Older runs without a
+decoded length are readable but excluded from automatic merges. A
+successful manual compaction rewrites them with the new metadata.
+There is no migration from the original prototype. Keep partitions fixed.
 Use disposable data until the format stabilizes. TTLs saturate at the
 last second representable by a 32-bit Unix timestamp.
 

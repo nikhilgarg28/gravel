@@ -1,7 +1,9 @@
 # How much of the oldest index should stay in RAM?
 
-Gravel currently has a sequence of immutable runs per shard. It does
-not have a fixed bottom level. Open reads and validates each full v2
+This historical model predates automatic compaction and the offsets and
+paged implementations. See [the actual measurements](tiers.md) for the
+current choices. The model used a sequence of immutable runs per shard
+without a fixed bottom level. Open reads and validates each full v2
 index, then retains per-partition Elias–Fano structures and 64-byte
 groups in memory. Cross-run Bloom filters are optional. The OS may
 also hold file pages. The following experiment changes no storage policy.
@@ -31,7 +33,7 @@ window, which can include multiple groups.
 
 ## Measurements
 
-Run the following on the [read fixture](README.md). The [raw counts](index-model.csv)
+Use revision `c071fc5` and run the following on the [read fixture](README.md). The [raw counts](index-model.csv)
 come from checked public reads with no decoded cache. The added counters
 run only with the benchmark feature. They track table 1, the oldest run
 in a fresh directory. These are logical reads and modeled capacities.

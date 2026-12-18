@@ -6,25 +6,23 @@ has additional requirements. The following are proposed release gates.
 
 ## What maintenance does today
 
-1. Reaching the WAL byte threshold rotates the log between batches. A
-   background job writes the sealed memtable to a new immutable run.
-   Explicit `flush()` waits for publication. Neither operation merges old runs.
-2. Without retention limits, old runs stay on disk until the application
-   calls `compact()`. Repeated overwrites can grow space usage and the
-   number of indexes and files that reads must consider. Expiry and deletes
-   hide old values immediately according to read semantics. Reclaiming
-   their storage takes a rewrite.
-3. `compact()` seals the active WAL, includes all older runs, resolves
-   versions per partition and writes one replacement table per initialized
-   shard. Including all older runs makes dropping tombstones and expired
-   rows safe. Gravel publishes the manifest before retiring the inputs.
-   `ShardedDB::compact()` drains prior requests and pauses new dispatch
-   on each owner while it rewrites that owner's shards in sequence.
-4. For disposable caches, `cache_limits` instead permanently drops whole
-   oldest runs on publication and reopen. Live values can disappear. A
-   single oversized run can leave the shard empty. Manual compaction is
-   rejected for initialized shards in this mode. A cache can ship with
-   FIFO eviction if measured hit rates and write costs are acceptable.
+1. WAL rotation triggers a background flush. In retained mode the default
+   planner replaces eight adjacent runs of the same tier with one file
+   pair at the next tier, subject to a decoded input ceiling. Each merge
+   streams sorted rows and publishes its own atomic manifest update.
+   New WALs can be sealed while compaction is running. Recovery follows
+   the manifest's visibility order, including when file IDs are out of order.
+2. Expiry and deletes hide old values immediately. Partial merges keep
+   shadow markers until all older runs have been covered. Reads pin
+   old files until their snapshots finish. Opening or explicitly flushing
+   a shard can wait for an entire cascade.
+3. `compact()` remains an explicit full rewrite. It bypasses the automatic
+   ceiling and has to fit in a single v2 output. Sharded maintenance
+   operations drain requests and pause new dispatch on each owner.
+4. For disposable caches, `cache_limits` permanently drops whole oldest
+   runs on publication and reopen. Live values can disappear. This mode
+   disables tiered merges and rejects manual compaction. A cache can ship
+   with FIFO eviction if measured hit rates and write costs are acceptable.
 
 ## Before using it as a cache
 
@@ -56,13 +54,12 @@ has additional requirements. The following are proposed release gates.
 
 ## Additional work for retained data
 
-- Replace the full rewrite barrier with incremental background compaction
-  triggered by run count and byte pressure. Budget read/write bandwidth,
-  split output before the v2 32-bit index or data offsets overflow, and
-  keep tombstones and expiry markers until every older overlapping input
-  has been covered. Bound merge memory independent of partition skew.
-  Today the replacement coexists with all inputs and needs the largest
-  decoded partition plus a hash per distinct output key.
+- Add multi-file outputs for terminal tiers, bandwidth and CPU budgets
+  shared across shards, and an explicit limit on outstanding merge debt.
+  Today a job larger than the ceiling stays queued as separate files.
+  Splitting must preserve ordinal scans, marker visibility and atomic
+  publication. Budget memory for the output filter, the current partition
+  index and the temporary full index read during open, even in paged mode.
 - Specify the acknowledgement contract. The default one-second periodic
   WAL sync permits recent data loss on power failure. Setting
   `wal_fsync_interval_ms = None` syncs before acknowledgement. Validate

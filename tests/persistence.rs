@@ -456,3 +456,131 @@ async fn ttl_saturates_instead_of_wrapping_to_an_expired_value() {
     db.flush().await.unwrap();
     assert_eq!(db.get(&"ttl".into(), 0).await.unwrap(), Some("live".into()));
 }
+
+#[tokio::test]
+async fn compact_rewrites_all_partitions_and_preserves_latest_state() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    db.compact().await.unwrap();
+    for n in 0..5 {
+        let mut b = WriteBatch::new();
+        for j in 0..200 {
+            b.set(format!("key{j}").into(), 0, format!("v{n}").into(), None);
+            b.set("list".into(), j, format!("{n}-{j}").into(), None);
+        }
+        db.update(b).await.unwrap();
+        db.flush().await.unwrap();
+    }
+    let mut last = WriteBatch::new();
+    last.delete("list".into(), 0);
+    last.set("list".into(), 1, "expired".into(), Some(0));
+    last.set("list".into(), u64::MAX, "end".into(), None);
+    last.delete("key3".into(), 0);
+    db.update(last).await.unwrap();
+    let expected = db.scan(&"list".into(), 0, u64::MAX, None).await.unwrap();
+    assert_eq!(expected.len(), 199);
+    db.compact().await.unwrap();
+    assert_eq!(
+        db.scan(&"list".into(), 0, u64::MAX, None).await.unwrap(),
+        expected
+    );
+    db.compact().await.unwrap(); // seal an empty active WAL
+    drop(db);
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|f| f
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".grvl"))
+            .count(),
+        2
+    );
+    let db = DB::open(opts).await.unwrap();
+    for j in 0..200 {
+        let value = db.get(&format!("key{j}").into(), 0).await.unwrap();
+        assert_eq!(value, (j != 3).then(|| Bytes::from("v4")));
+    }
+    assert_eq!(
+        db.scan(&"list".into(), 0, u64::MAX, None).await.unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn failed_compaction_replays_the_seal_without_losing_the_inputs() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    db.update(batch("keep", "older")).await.unwrap();
+    db.flush().await.unwrap();
+    db.update(batch("active", "newer")).await.unwrap();
+    let tmp = dir.path().join("tmp");
+    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::write(&tmp, b"interrupt build").unwrap();
+    assert!(db.compact().await.is_err());
+    assert!(dir.path().join("1.index.grvl").exists());
+    assert!(dir.path().join("2.wal").exists());
+    drop(db);
+    std::fs::remove_file(tmp).unwrap();
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(
+        db.get(&"keep".into(), 1).await.unwrap(),
+        Some("older".into())
+    );
+    assert_eq!(
+        db.get(&"active".into(), 1).await.unwrap(),
+        Some("newer".into())
+    );
+    let mut b = WriteBatch::new();
+    for key in ["keep", "active"] {
+        b.delete(key.into(), 1);
+    }
+    db.update(b).await.unwrap();
+    db.compact().await.unwrap();
+    assert!(db.get(&"keep".into(), 1).await.unwrap().is_none());
+    assert!(
+        db.scan(&"active".into(), 0, 10, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshots_and_new_writes_survive_rewrite() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = std::sync::Arc::new(DB::open(opts.clone()).await.unwrap());
+    for n in 0..3 {
+        let mut b = WriteBatch::new();
+        for i in 0..150 {
+            b.set("key".into(), i, format!("{n}").into(), None);
+        }
+        db.update(b).await.unwrap();
+        db.flush().await.unwrap();
+    }
+    let worker = db.clone();
+    let compaction = tokio::spawn(async move { worker.compact().await.unwrap() });
+    for _ in 0..4 {
+        let rows = db.scan(&"key".into(), 0, 149, None).await.unwrap();
+        assert_eq!(rows.len(), 150);
+        assert!(rows.iter().all(|(_, v)| v == "2"));
+        db.update(batch("later", "visible")).await.unwrap();
+    }
+    compaction.await.unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(
+        db.get(&"later".into(), 1).await.unwrap(),
+        Some("visible".into())
+    );
+    assert_eq!(
+        db.scan(&"key".into(), 0, 149, None).await.unwrap().len(),
+        150
+    );
+}

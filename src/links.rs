@@ -92,6 +92,10 @@ impl Band {
 pub(crate) struct Runs(Vec<Arc<Band>>);
 
 impl Runs {
+    pub(crate) fn tables(&self) -> impl Iterator<Item = &Arc<DiskTable>> {
+        self.0.iter().flat_map(|b| b.tables.iter())
+    }
+
     pub(crate) fn push(&mut self, mut table: DiskTable, link: bool) {
         let mut filter = std::mem::take(&mut table.filter);
         if !link {

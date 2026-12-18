@@ -90,6 +90,10 @@ impl DB {
                     let table = DiskTable::open(id, dir.clone())
                         .await
                         .with_context(|| format!("opening table {id}"))?;
+                    ensure!(
+                        table.partitions() == options.num_partitions,
+                        "table partition count mismatch"
+                    );
                     runs.push(table, options.link_runs);
                 }
                 let mut crc = manifest.cumulative_crc32;
@@ -151,8 +155,8 @@ impl DB {
             manifest.table_ids.drain(..retired);
             manifest.publish().await?;
         }
-        if options.cache_limits.is_some() {
-            // A crash after publishing an eviction may leave obsolete files.
+        {
+            // A crash after publishing a compaction or eviction may leave obsolete files.
             let first = manifest
                 .table_ids
                 .first()
@@ -160,18 +164,20 @@ impl DB {
                 .or(manifest.active_memtable_id.as_ref())
                 .unwrap()
                 .as_u64();
-            let mut files = fs::read_dir(dir).await?;
-            while let Some(file) = files.next_entry().await? {
-                let name = file.file_name();
-                let Some((id, suffix)) = name.to_str().and_then(|n| n.split_once('.')) else {
-                    continue;
-                };
-                if matches!(suffix, "index.grvl" | "data.grvl" | "wal")
-                    && id
-                        .parse::<u64>()
-                        .is_ok_and(|n| n != 0 && n < first && id == n.to_string())
-                {
-                    fs::remove_file(file.path()).await?;
+            if first > 1 {
+                let mut files = fs::read_dir(dir).await?;
+                while let Some(file) = files.next_entry().await? {
+                    let name = file.file_name();
+                    let Some((id, suffix)) = name.to_str().and_then(|n| n.split_once('.')) else {
+                        continue;
+                    };
+                    if matches!(suffix, "index.grvl" | "data.grvl" | "wal")
+                        && id
+                            .parse::<u64>()
+                            .is_ok_and(|n| n != 0 && n < first && id == n.to_string())
+                    {
+                        fs::remove_file(file.path()).await?;
+                    }
                 }
             }
         }
@@ -213,6 +219,16 @@ impl DB {
         })
         .await
         .map_err(anyhow::Error::from)??;
+        Ok(())
+    }
+
+    /// Flush and rewrite all runs into one v2 table. Working memory includes
+    /// the largest partition. For disposable FIFO caches use flush instead.
+    pub async fn compact(&self) -> GravelResult<()> {
+        let db = self.0.clone();
+        crate::sharded::background(async move { db.publish(true).await })
+            .await
+            .context("compaction task stopped")??;
         Ok(())
     }
 
@@ -334,11 +350,34 @@ impl Writer {
 
 impl Inner {
     async fn drain(&self) -> Result<()> {
+        self.publish(false).await
+    }
+
+    async fn publish(&self, mut compact: bool) -> Result<()> {
         let _builder = self.builder.lock().await;
         loop {
+            let mut rewrite = false;
             let (sealed, crc, dir) = {
-                let writer = self.writer.lock().await;
+                let mut writer = self.writer.lock().await;
                 writer.check()?;
+                if compact {
+                    ensure!(
+                        writer.manifest.options.cache_limits.is_none(),
+                        "compaction changes FIFO cache ordering"
+                    );
+                    if writer.pending.is_empty() {
+                        if writer.manifest.table_ids.is_empty() && writer.wal_bytes == 0 {
+                            return Ok(());
+                        }
+                        // Reserve a fresh output ID by sealing even an empty log.
+                        // Until the replacement is durable, recovery can simply
+                        // replay this seal as a normal flush over the old runs.
+                        let result = writer.seal(&self.view).await;
+                        writer.record(result)?;
+                        rewrite = true;
+                        compact = false;
+                    }
+                }
                 let Some((sealed, crc)) = writer.pending.front() else {
                     return Ok(());
                 };
@@ -349,26 +388,41 @@ impl Inner {
                 )
             };
             let id = sealed.id;
+            let current = self.view.read().await.runs.clone();
             let result = async {
-                DiskTable::build(dir.clone(), id, &sealed).await?;
+                if rewrite {
+                    DiskTable::build_from(dir.clone(), id, &sealed, Some(&current)).await?;
+                } else {
+                    DiskTable::build(dir.clone(), id, &sealed).await?;
+                }
                 DiskTable::open(id, dir.clone()).await
             }
             .await;
             // Only the builder mutates immutable runs. Assemble the next
             // snapshot without holding either lock during filter interleaving.
-            let mut runs = self.view.read().await.runs.as_ref().clone();
+            let mut runs = if rewrite {
+                Runs::default()
+            } else {
+                current.as_ref().clone()
+            };
+            drop(current);
             let options = self.writer.lock().await.manifest.options.clone();
             let disk = match result {
                 Ok(table) => table,
                 Err(err) => return self.writer.lock().await.record(Err(err)),
             };
             runs.push(disk, options.link_runs);
-            let retired = runs.trim(options.cache_limits);
+            let evicted = runs.trim(options.cache_limits);
             let mut writer = self.writer.lock().await;
             writer.check()?;
             // Writes may have rotated more WALs during the build. Start from
             // the current manifest, never the one at build start.
             let mut next = writer.manifest.clone();
+            let retired = if rewrite {
+                next.table_ids.len()
+            } else {
+                evicted
+            };
             next.table_ids.push(id);
             let obsolete: Vec<_> = next.table_ids.drain(..retired).collect();
             next.sealed_memtable_ids.remove(0);

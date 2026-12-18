@@ -25,6 +25,10 @@ pub struct DiskTable {
 }
 
 impl DiskTable {
+    pub(crate) fn partitions(&self) -> u64 {
+        self.num_partitions
+    }
+
     pub async fn open(id: TableId, dir: PathBuf) -> anyhow::Result<Self> {
         let index_path = dir.join(format!("{}.index.grvl", id.as_u64()));
         let data_path = dir.join(format!("{}.data.grvl", id.as_u64()));
@@ -166,7 +170,15 @@ impl DiskTable {
         id: TableId,
         memtable: &Memtable,
     ) -> anyhow::Result<()> {
-        // create the directory if it doesn't exist
+        Self::build_from(dir, id, memtable, None).await
+    }
+
+    pub(crate) async fn build_from(
+        dir: PathBuf,
+        id: TableId,
+        memtable: &Memtable,
+        older: Option<&crate::links::Runs>,
+    ) -> anyhow::Result<()> {
         tokio::fs::create_dir_all(&dir).await?;
         tokio::fs::create_dir_all(dir.join("tmp")).await?;
         let uuid = Uuid::new_v4();
@@ -186,131 +198,96 @@ impl DiskTable {
         let mut index_writer = BufWriter::new(index_file);
 
         let num_partitions = memtable.num_partitions;
-        let mut cur_partition = 0u64;
-        let mut partition_footers = vec![
-            PartitionIndexFooter {
-                offset: 0,
-                num_groups: 0,
-                num_ef_bytes: 0,
-            };
-            num_partitions as usize
-        ];
-        let mut data_offset = 0u32; // Offset in data file
-        let mut index_offset = 0u32; // Offset in index file
-
-        // Initialize first partition
-        partition_footers[0] = PartitionIndexFooter {
-            offset: 0,
-            num_groups: 0,
-            num_ef_bytes: 0,
-        };
-        let mut sigs = Vec::new();
+        let mut partition_footers = Vec::with_capacity(num_partitions as usize);
+        let mut data_offset = 0u32;
+        let mut index_offset = 0u32;
+        let mut hashes = Vec::new();
         let mut groups = Vec::new();
+        let mut sigs = Vec::new();
+        let mut entries = Vec::with_capacity(28);
 
-        let mut iter = memtable.inner().iter();
-        let mut next = iter.next();
-        while next.is_some() {
-            let ((partition, hash, key, ordinal), value) = next.unwrap();
-            next = iter.next();
-            // Check if partition changed
-            if *partition != cur_partition {
-                // Finalize previous partition in index file
-                if !groups.is_empty() {
-                    let groups_size = write_groups(&mut index_writer, &groups).await?;
-                    index_offset = index_offset
-                        .checked_add(groups_size.try_into()?)
-                        .context("index too large")?;
-                    let ef = EF::build(&sigs);
-                    let ef_size = ef.write(&mut index_writer).await?;
-                    partition_footers[cur_partition as usize].num_groups = groups.len() as u32;
-                    partition_footers[cur_partition as usize].num_ef_bytes = ef_size as u32;
-                    index_offset = index_offset
-                        .checked_add(ef_size.try_into()?)
-                        .context("index too large")?;
+        for partition in 0..num_partitions {
+            groups.clear();
+            sigs.clear();
+            let start = (partition, 0, Bytes::new(), 0);
+            let end = (partition + 1, 0, Bytes::new(), 0);
+            let current = memtable.inner().range(start..end);
+            let mut merged = std::collections::BTreeMap::new();
+            let mut rows = if let Some(runs) = older {
+                // All older versions participate. Overwrite in publication
+                // order, then discard shadow markers only after the full merge.
+                for run in runs.tables() {
+                    ensure!(
+                        run.num_partitions == num_partitions,
+                        "partition count mismatch"
+                    );
+                    for group in &run.l1_groups[partition as usize] {
+                        let rows = run
+                            .read_selected(group, move |key, ord| {
+                                Some((
+                                    partition,
+                                    utils::hash(key),
+                                    Bytes::copy_from_slice(key),
+                                    ord,
+                                ))
+                            })
+                            .await?;
+                        merged.extend(rows);
+                    }
                 }
-
-                // Set partition positions for skipped partitions
-                for p in (cur_partition + 1)..=*partition {
-                    partition_footers[p as usize] = PartitionIndexFooter {
-                        offset: index_offset,
-                        num_groups: 0,
-                        num_ef_bytes: 0,
-                    };
-                }
-
-                // Start new partition
-                cur_partition = *partition;
-                sigs.clear();
-                groups.clear();
-                // partition_positions[*partition as usize] = index_offset;
+                merged.extend(current.map(|(k, v)| (k.clone(), v.clone())));
+                merged.retain(|_, v| !matches!(v, Value::Tombstone) && !v.is_expired());
+                merged.range(..)
+            } else {
+                current
             }
-
-            // Build a group (up to 28 entries)
-            let mut entries = Vec::with_capacity(28);
-            let mut fps = [0u16; 28];
-            let mut idx = 0;
-
-            // Add first entry
-            entries.push((key.clone(), *hash, *ordinal, value.clone()));
-            sigs.push(combine(*hash, *ordinal));
-            fps[idx] = utils::fingerprint(*hash, *ordinal);
-            idx += 1;
-
-            // Collect more entries for this group (up to 28 total)
-            while entries.len() < 28 && next.is_some() {
-                if next.unwrap().0.0 != cur_partition {
-                    break;
+            .peekable();
+            while rows.peek().is_some() {
+                entries.clear();
+                let mut fps = [0u16; 28];
+                for (i, ((_, h, k, o), v)) in rows.by_ref().take(28).enumerate() {
+                    if i == 0 {
+                        sigs.push(combine(*h, *o));
+                    }
+                    if older.is_some() && hashes.last() != Some(h) {
+                        hashes.push(*h);
+                    }
+                    fps[i] = utils::fingerprint(*h, *o);
+                    entries.push((k.clone(), *h, *o, v.clone()));
                 }
-                let ((_, h, k, o), v) = next.unwrap();
-                next = iter.next();
-                entries.push((k.clone(), *h, *o, v.clone()));
-                fps[idx] = utils::fingerprint(*h, *o);
-                idx += 1;
+                let l2_offset = data_offset;
+                let size = write_data(&mut data_writer, &entries).await?;
+                data_offset = data_offset
+                    .checked_add(size.try_into()?)
+                    .context("table exceeds 32-bit offsets")?;
+                groups.push(Group {
+                    l2_offset,
+                    num_entries: entries.len() as u8,
+                    fps,
+                    frame_bytes: [0; 3],
+                });
             }
-
-            // Write L2 data group to data file
-            let l2_offset = data_offset;
-            let data_size = write_data(&mut data_writer, &entries).await?;
-            data_offset = data_offset
-                .checked_add(data_size.try_into()?)
-                .context("table exceeds 32-bit offsets")?;
-
-            // Create and store group metadata (l2_offset points into data file)
-            let group = Group {
-                l2_offset,
-                num_entries: entries.len() as u8,
-                fps,
-                frame_bytes: [0; 3],
-            };
-            groups.push(group);
+            let offset = index_offset;
+            let mut num_ef_bytes = 0;
+            if !groups.is_empty() {
+                let bytes = write_groups(&mut index_writer, &groups).await?;
+                num_ef_bytes = u32::try_from(EF::build(&sigs).write(&mut index_writer).await?)?;
+                index_offset = index_offset
+                    .checked_add(bytes.try_into()?)
+                    .and_then(|n| n.checked_add(num_ef_bytes))
+                    .context("index too large")?;
+            }
+            partition_footers.push(PartitionIndexFooter {
+                offset,
+                num_groups: groups.len() as u32,
+                num_ef_bytes,
+            });
         }
-
-        // Finalize last partition in index file
-        if !groups.is_empty() {
-            let groups_size = write_groups(&mut index_writer, &groups).await?;
-            index_offset = index_offset
-                .checked_add(groups_size.try_into()?)
-                .context("index too large")?;
-            let ef = EF::build(&sigs);
-            let ef_size = ef.write(&mut index_writer).await?;
-            index_offset = index_offset
-                .checked_add(ef_size.try_into()?)
-                .context("index too large")?;
-            partition_footers[cur_partition as usize].num_groups = groups.len() as u32;
-            partition_footers[cur_partition as usize].num_ef_bytes = ef_size as u32;
-        }
-
-        // Set partition positions for any remaining empty partitions
-        for p in (cur_partition + 1)..num_partitions {
-            partition_footers[p as usize] = PartitionIndexFooter {
-                offset: index_offset,
-                num_groups: 0,
-                num_ef_bytes: 0,
-            };
-        }
-
-        // Write partition positions array to index file
-        let filter = crate::links::build(memtable.inner().keys().map(|k| k.1));
+        let filter = if older.is_some() {
+            crate::links::build(hashes.iter().copied())
+        } else {
+            crate::links::build(memtable.inner().keys().map(|k| k.1))
+        };
         let filter_len = u32::try_from(filter.len() * 8)?;
         let partition_pos_offset = index_offset
             .checked_add(filter_len)
@@ -614,6 +591,18 @@ impl DiskTable {
         min: u64,
         max: u64,
     ) -> anyhow::Result<Vec<(u64, Value)>> {
+        let key = key.clone();
+        self.read_selected(group, move |k, o| {
+            (k == key.as_ref() && (min..=max).contains(&o)).then_some(o)
+        })
+        .await
+    }
+
+    async fn read_selected<T: Send + 'static>(
+        &self,
+        group: &Group,
+        select: impl Fn(&[u8], u64) -> Option<T> + Send + 'static,
+    ) -> anyhow::Result<Vec<(T, Value)>> {
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.reads += 1);
         let file = self.data_file.clone();
@@ -625,9 +614,8 @@ impl DiskTable {
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         if size != 0 && crate::IoBackend::current() == crate::IoBackend::IoUring {
             let frame = crate::io_backend::ring_read(&file, offset, size).await?;
-            return decode(&frame, count, key, min, max);
+            return decode(&frame, count, select);
         }
-        let key = key.clone();
         tokio::task::spawn_blocking(move || {
             let size = if size == 0 {
                 // Rare oversized frames cannot fit the inline length.
@@ -641,7 +629,7 @@ impl DiskTable {
             };
             let mut frame = vec![0; size];
             read_at(&file, &mut frame, offset)?;
-            decode(&frame, count, &key, min, max)
+            decode(&frame, count, select)
         })
         .await?
     }
@@ -649,13 +637,11 @@ impl DiskTable {
 
 // Validate every row but only allocate values for exact, in-range matches.
 // No returned slice keeps an entire decompressed group alive.
-fn decode(
+fn decode<T>(
     frame: &[u8],
     count: usize,
-    key: &[u8],
-    min: u64,
-    max: u64,
-) -> anyhow::Result<Vec<(u64, Value)>> {
+    select: impl Fn(&[u8], u64) -> Option<T>,
+) -> anyhow::Result<Vec<(T, Value)>> {
     let (header, compressed) = frame.split_at_checked(8).context("short group")?;
     ensure!(
         u32::from_le_bytes(header[..4].try_into()?) as usize == compressed.len(),
@@ -684,7 +670,7 @@ fn decode(
             "bad row kind"
         );
         let bytes = data.split_off(..size).context("short value")?;
-        if row_key == key && (min..=max).contains(&ordinal) {
+        if let Some(selected) = select(row_key, ordinal) {
             let value = if fields[12] == 0 {
                 Value::Tombstone
             } else {
@@ -693,7 +679,7 @@ fn decode(
                     expiry: std::num::NonZeroU32::new(expiry),
                 }
             };
-            rows.push((ordinal, value));
+            rows.push((selected, value));
         }
     }
     ensure!(data.is_empty(), "extra group data");

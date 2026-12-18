@@ -170,6 +170,7 @@ async fn scatter_gather_preserves_misses_duplicates_and_order() {
     let db = ShardedDB::open(options(&dir)).await.unwrap();
     assert!(db.get_many(&[]).await.unwrap().is_empty());
     let mut points = vec![];
+    db.compact().await.unwrap();
     for n in 0..36 {
         let key = Bytes::from(format!("row-{n}"));
         db.update(put(key.clone(), n)).await.unwrap();
@@ -181,6 +182,7 @@ async fn scatter_gather_preserves_misses_duplicates_and_order() {
     b.delete(points[1].0.clone(), 0);
     db.update(b).await.unwrap();
     points.reverse();
+    db.compact().await.unwrap();
     points.extend_from_within(..);
     points.extend_from_within(..);
     let got = db.get_many(&points).await.unwrap();

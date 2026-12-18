@@ -72,7 +72,7 @@ enum Request {
     Get(Bytes, u64, Reply<Option<Bytes>>),
     Scan(Bytes, u64, u64, Option<usize>, Reply<Vec<(u64, Bytes)>>),
     Update(WriteBatch, Reply<()>),
-    Flush(Reply<()>),
+    Maintain { compact: bool, reply: Reply<()> },
 }
 
 struct Worker {
@@ -249,12 +249,21 @@ impl ShardedDB {
 
     /// Wait for all prior requests on every worker and publish their tables.
     pub async fn flush(&self) -> GravelResult<()> {
+        self.maintain(false).await
+    }
+
+    /// Rewrite each shard independently, one shard at a time per worker.
+    pub async fn compact(&self) -> GravelResult<()> {
+        self.maintain(true).await
+    }
+
+    async fn maintain(&self, compact: bool) -> GravelResult<()> {
         let mut replies = Vec::new();
         for worker in &self.workers {
             let (tx, rx) = oneshot::channel();
             worker
                 .tx
-                .send((0, Request::Flush(tx)))
+                .send((0, Request::Maintain { compact, reply: tx }))
                 .await
                 .map_err(|_| anyhow::anyhow!("worker stopped"))?;
             replies.push(rx);
@@ -346,15 +355,21 @@ async fn serve(
             loop {
                 let next = rx.recv().await;
                 let (shard, op) = match next {
-                    Some((_, Request::Flush(_))) | None => {
+                    Some((_, Request::Maintain { .. })) | None => {
                         // This dispatcher is the only permit issuer. Holding every
                         // permit is a barrier for all previously submitted tasks.
                         let _barrier = permits.acquire_many(options.queue_depth as u32).await?;
+                        let compact =
+                            matches!(next, Some((_, Request::Maintain { compact: true, .. })));
                         let mut outcome = Ok(());
                         for db in shards.iter().flatten() {
-                            outcome = outcome.and(db.flush().await);
+                            outcome = outcome.and(if compact {
+                                db.compact().await
+                            } else {
+                                db.flush().await
+                            });
                         }
-                        if let Some((_, Request::Flush(reply))) = next {
+                        if let Some((_, Request::Maintain { reply, .. })) = next {
                             let _ = reply.send(outcome);
                             continue;
                         }
@@ -394,7 +409,7 @@ async fn serve(
                                 continue;
                             }
                         },
-                        Request::Many(..) | Request::Flush(_) => unreachable!(),
+                        Request::Many(..) | Request::Maintain { .. } => unreachable!(),
                     }
                 }
                 let db = slot.as_ref().unwrap().clone();
@@ -410,7 +425,7 @@ async fn serve(
                         Request::Update(b, tx) => {
                             let _ = tx.send(db.update(b).await);
                         }
-                        Request::Many(..) | Request::Flush(_) => unreachable!(),
+                        Request::Many(..) | Request::Maintain { .. } => unreachable!(),
                     }
                 }));
             }

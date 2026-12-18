@@ -21,3 +21,10 @@ flatbuffers = "24.12.23"
 
 [dev-dependencies]
 tempfile = "3.10"
+
+[features]
+bench-metrics = []
+
+[[bench]]
+name = "reads"
+harness = false

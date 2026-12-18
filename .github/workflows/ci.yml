@@ -24,6 +24,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked
       - run: cargo test --locked --release
+      - name: Verify read benchmark fixtures and metrics
+        run: cargo bench --locked --features bench-metrics --bench reads -- --quick
       - name: Check the minimum supported Rust version
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update

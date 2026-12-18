@@ -9,6 +9,8 @@ mod error;
 mod generated;
 mod manifest;
 mod memtable;
+#[cfg(feature = "bench-metrics")]
+pub mod metrics;
 mod options;
 mod table;
 mod utils;

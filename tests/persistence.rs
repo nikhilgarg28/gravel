@@ -324,6 +324,7 @@ async fn invalid_record_rejects_entire_batch_without_poisoning_writer() {
 async fn linked_and_unlinked_reads_match_across_band_boundaries() {
     let dir = TempDir::new().unwrap();
     let mut opts = options(&dir);
+    opts.compaction = gravel::Compaction::Manual;
     let db = DB::open(opts.clone()).await.unwrap();
     let key = Bytes::from("list");
     for i in 0..19 {

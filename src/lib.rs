@@ -23,6 +23,6 @@ pub use db::DB;
 pub use disk::DiskTable as GravelTable;
 pub use error::{GravelError, GravelResult};
 pub use io_backend::IoBackend;
-pub use options::{CacheLimits, DBOptions};
+pub use options::{CacheLimits, Compaction, DBOptions, IndexResidency};
 pub use sharded::{ShardOptions, ShardedDB};
 pub use table::{ROTable, Table, TableId, Value, WriteBatch};

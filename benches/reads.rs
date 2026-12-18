@@ -136,6 +136,8 @@ async fn main() -> Result<()> {
     for runs in [1, 8] {
         let dir = tempfile::tempdir()?;
         let mut opts = DBOptions::new(dir.path().to_owned(), 4, u64::MAX, 16);
+        // This fixture deliberately holds the number of runs fixed.
+        opts.compaction = gravel::Compaction::Manual;
         opts.link_runs = linked;
         let db = DB::open(opts.clone()).await?;
         build(&db, points, runs).await?;

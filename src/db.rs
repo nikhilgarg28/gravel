@@ -75,6 +75,17 @@ impl DB {
             options.wal_fsync_interval_ms != Some(0),
             "zero WAL sync interval"
         );
+        if let crate::Compaction::Tiered {
+            fan_in,
+            max_input_bytes,
+        } = options.compaction
+        {
+            ensure!((2..=64).contains(&fan_in), "fan_in must be in 2..=64");
+            ensure!(
+                (1..=2u64 << 30).contains(&max_input_bytes),
+                "merge ceiling must be in 1..=2 GiB"
+            );
+        }
         if let Some(limits) = options.cache_limits {
             ensure!(
                 limits.max_runs > 0 && limits.max_bytes > 0,
@@ -180,28 +191,35 @@ impl DB {
             manifest.publish().await?;
         }
         {
-            // A crash after publishing a compaction or eviction may leave obsolete files.
-            let first = manifest
-                .table_ids
-                .first()
-                .or(manifest.sealed_memtable_ids.first())
-                .or(manifest.active_memtable_id.as_ref())
-                .unwrap()
-                .as_u64();
-            if first > 1 {
-                let mut files = fs::read_dir(dir).await?;
-                while let Some(file) = files.next_entry().await? {
-                    let name = file.file_name();
-                    let Some((id, suffix)) = name.to_str().and_then(|n| n.split_once('.')) else {
-                        continue;
-                    };
-                    if matches!(suffix, "index.grvl" | "data.grvl" | "wal")
-                        && id
-                            .parse::<u64>()
-                            .is_ok_and(|n| n != 0 && n < first && id == n.to_string())
-                    {
-                        fs::remove_file(file.path()).await?;
+            // After a crash there can be holes anywhere in the table ID
+            // sequence. An unpublished output may have the next free ID.
+            let live: std::collections::HashSet<_> = manifest.table_ids.iter().copied().collect();
+            let mut files = fs::read_dir(dir).await?;
+            while let Some(file) = files.next_entry().await? {
+                let name = file.file_name();
+                let Some((prefix, suffix)) = name.to_str().and_then(|n| n.split_once('.')) else {
+                    continue;
+                };
+                let Ok(n) = prefix.parse::<u64>() else {
+                    continue;
+                };
+                if n == 0 || n > manifest.next_table_id || prefix != n.to_string() {
+                    continue;
+                }
+                let stale = match suffix {
+                    "index.grvl" | "data.grvl" => !live.contains(&TableId::from_u64(n)),
+                    "wal" => {
+                        n < manifest
+                            .sealed_memtable_ids
+                            .first()
+                            .or(manifest.active_memtable_id.as_ref())
+                            .unwrap()
+                            .as_u64()
                     }
+                    _ => false,
+                };
+                if stale {
+                    fs::remove_file(file.path()).await?;
                 }
             }
         }
@@ -395,13 +413,82 @@ impl Inner {
         self.publish(false).await
     }
 
+    // The builder serializes publication, while WAL rotation can continue.
+    // Reserve a fresh ID. The manifest still names every input until the
+    // entire replacement pair and the new manifest are durable.
+    async fn merge_tier(
+        &self,
+        current: Arc<Runs>,
+        span: std::ops::Range<usize>,
+        options: DBOptions,
+    ) -> Result<()> {
+        let id = {
+            let mut writer = self.writer.lock().await;
+            writer.check()?;
+            let id = writer.manifest.next_table_id;
+            writer.manifest.next_table_id = id.checked_add(1).context("table ID exhausted")?;
+            TableId::from_u64(id)
+        };
+        let inputs = current
+            .tables()
+            .skip(span.start)
+            .take(span.len())
+            .cloned()
+            .collect();
+        let empty = Memtable::new(id, options.num_partitions);
+        let dir = &options.data_dir;
+        DiskTable::build_from(
+            dir.clone(),
+            id,
+            &empty,
+            crate::disk::Build::Tier {
+                inputs,
+                bottom: span.start == 0,
+            },
+        )
+        .await?;
+        let table = DiskTable::open(id, dir.clone()).await?;
+        let replacement = current.replace(span.clone(), table, options.link_runs);
+        let retired = {
+            let mut writer = self.writer.lock().await;
+            writer.check()?;
+            let mut next = writer.manifest.clone();
+            next.version = 3;
+            let retired: Vec<_> = next.table_ids.splice(span, [id]).collect();
+            writer.record(next.publish().await)?;
+            self.view.write().await.runs = Arc::new(replacement);
+            writer.manifest = next;
+            retired
+        };
+        drop(current);
+        for old in retired {
+            for suffix in ["index.grvl", "data.grvl"] {
+                fs::remove_file(dir.join(format!("{old}.{suffix}"))).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn publish(&self, mut compact: bool) -> Result<()> {
         let _builder = self.builder.lock().await;
+        let mut after_flush = false;
         loop {
             let mut rewrite = false;
             let (sealed, crc, dir) = {
                 let mut writer = self.writer.lock().await;
                 writer.check()?;
+                if !compact && (after_flush || writer.pending.is_empty()) {
+                    let current = self.view.read().await.runs.clone();
+                    if let Some(span) = current.plan(&writer.manifest.options) {
+                        let options = writer.manifest.options.clone();
+                        drop(writer);
+                        let result = self.merge_tier(current, span, options).await;
+                        self.writer.lock().await.record(result)?;
+                        after_flush = false;
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                }
                 if compact {
                     ensure!(
                         writer.manifest.options.cache_limits.is_none(),
@@ -429,11 +516,18 @@ impl Inner {
                     writer.manifest.options.data_dir.clone(),
                 )
             };
+            after_flush = true;
             let id = sealed.id;
             let current = self.view.read().await.runs.clone();
             let result = async {
                 if rewrite {
-                    DiskTable::build_from(dir.clone(), id, &sealed, Some(&current)).await?;
+                    DiskTable::build_from(
+                        dir.clone(),
+                        id,
+                        &sealed,
+                        crate::disk::Build::Full(&current),
+                    )
+                    .await?;
                 } else {
                     DiskTable::build(dir.clone(), id, &sealed).await?;
                 }

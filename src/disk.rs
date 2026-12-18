@@ -17,6 +17,8 @@ use uuid::Uuid;
 pub struct DiskTable {
     incarnation: u64,
     pub(crate) file_bytes: u64,
+    pub(crate) level: u8,
+    pub(crate) row_bytes: u64,
     pub(crate) filter: Vec<u64>,
     id: TableId,
     num_partitions: u64,
@@ -25,6 +27,18 @@ pub struct DiskTable {
     data_file: Arc<std::fs::File>,
     data_len: u64,
 }
+
+pub(crate) enum Build<'a> {
+    Flush,
+    Full(&'a crate::links::Runs),
+    Tier {
+        inputs: Vec<Arc<DiskTable>>,
+        bottom: bool,
+    },
+}
+
+mod merge;
+use merge::Merge;
 
 impl DiskTable {
     pub(crate) fn partitions(&self) -> u64 {
@@ -76,6 +90,16 @@ impl DiskTable {
             bytes
         } else {
             0
+        };
+        // Optional metadata in the checksummed v2 footer. Legacy runs
+        // have no decoded length and cannot safely enter a bounded job.
+        let (level, row_bytes) = if &footer._padding[8..12] == b"LVL1" {
+            (
+                footer._padding[12],
+                u64::from_le_bytes(footer._padding[13..21].try_into()?),
+            )
+        } else {
+            (0, u64::MAX)
         };
         let filter = index[pos_offset - filter_len..pos_offset]
             .chunks_exact(8)
@@ -162,6 +186,8 @@ impl DiskTable {
         });
         Ok(Self {
             incarnation: crate::block_cache::incarnation(),
+            level,
+            row_bytes,
             file_bytes: data_len + index.len() as u64 + 12,
             filter,
             id,
@@ -177,15 +203,33 @@ impl DiskTable {
         id: TableId,
         memtable: &Memtable,
     ) -> anyhow::Result<()> {
-        Self::build_from(dir, id, memtable, None).await
+        Self::build_from(dir, id, memtable, Build::Flush).await
     }
 
     pub(crate) async fn build_from(
         dir: PathBuf,
         id: TableId,
         memtable: &Memtable,
-        older: Option<&crate::links::Runs>,
+        build: Build<'_>,
     ) -> anyhow::Result<()> {
+        let (level, inputs, bottom) = match build {
+            Build::Flush => (0, vec![], false),
+            Build::Full(runs) => (
+                runs.tables()
+                    .map(|t| t.level)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+                runs.tables().cloned().collect(),
+                true,
+            ),
+            Build::Tier { inputs, bottom } => (
+                inputs[0].level.checked_add(1).context("tier overflow")?,
+                inputs,
+                bottom,
+            ),
+        };
+        let mut row_bytes = 0u64;
         tokio::fs::create_dir_all(&dir).await?;
         tokio::fs::create_dir_all(dir.join("tmp")).await?;
         let uuid = Uuid::new_v4();
@@ -218,49 +262,51 @@ impl DiskTable {
             sigs.clear();
             let start = (partition, 0, Bytes::new(), 0);
             let end = (partition + 1, 0, Bytes::new(), 0);
-            let current = memtable.inner().range(start..end);
-            let mut merged = std::collections::BTreeMap::new();
-            let mut rows = if let Some(runs) = older {
-                // All older versions participate. Overwrite in publication
-                // order, then discard shadow markers only after the full merge.
-                for run in runs.tables() {
-                    ensure!(
-                        run.num_partitions == num_partitions,
-                        "partition count mismatch"
-                    );
-                    for group in &run.l1_groups[partition as usize] {
-                        let rows = run
-                            .read_selected(group, 0, move |key, ord| {
-                                Some((
-                                    partition,
-                                    utils::hash(key),
-                                    Bytes::copy_from_slice(key),
-                                    ord,
-                                ))
-                            })
-                            .await?;
-                        merged.extend(rows.0);
-                    }
-                }
-                merged.extend(current.map(|(k, v)| (k.clone(), v.clone())));
-                merged.retain(|_, v| !matches!(v, Value::Tombstone) && !v.is_expired());
-                merged.range(..)
-            } else {
-                current
-            }
-            .peekable();
-            while rows.peek().is_some() {
+            let mut current = memtable.inner().range(start..end).peekable();
+            let mut merge = Merge::start(&inputs, partition as usize).await?;
+            let mut next = merge.next().await?;
+            loop {
                 entries.clear();
                 let mut fps = [0u16; 28];
-                for (i, ((_, h, k, o), v)) in rows.by_ref().take(28).enumerate() {
-                    if i == 0 {
-                        sigs.push(combine(*h, *o));
+                while entries.len() < 28 {
+                    // The sealed memtable is always newer than every run.
+                    let ordering = match (current.peek(), &next) {
+                        (Some(((.., h, k, o), _)), Some(((hash, key, ordinal), _))) => {
+                            (h, k, o).cmp(&(hash, key, ordinal))
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => break,
+                    };
+                    let ((h, k, o), mut v) = if ordering.is_gt() {
+                        std::mem::replace(&mut next, merge.next().await?).unwrap()
+                    } else {
+                        if ordering.is_eq() {
+                            next = merge.next().await?;
+                        }
+                        let ((_, h, k, o), v) = current.next().unwrap();
+                        ((*h, k.clone(), *o), v.clone())
+                    };
+                    if !inputs.is_empty() || bottom {
+                        if v.is_expired() {
+                            v = Value::Tombstone;
+                        }
+                        if bottom && matches!(v, Value::Tombstone) {
+                            continue;
+                        }
+                        if hashes.last() != Some(&h) {
+                            hashes.push(h);
+                        }
                     }
-                    if older.is_some() && hashes.last() != Some(h) {
-                        hashes.push(*h);
+                    if entries.is_empty() {
+                        sigs.push(combine(h, o));
                     }
-                    fps[i] = utils::fingerprint(*h, *o);
-                    entries.push((k.clone(), *h, *o, v.clone()));
+                    fps[entries.len()] = utils::fingerprint(h, o);
+                    row_bytes += 14 + k.len() as u64 + v.size();
+                    entries.push((k, h, o, v));
+                }
+                if entries.is_empty() {
+                    break;
                 }
                 let l2_offset = data_offset;
                 let size = write_data(&mut data_writer, &entries).await?;
@@ -290,7 +336,7 @@ impl DiskTable {
                 num_ef_bytes,
             });
         }
-        let filter = if older.is_some() {
+        let filter = if !inputs.is_empty() || bottom {
             crate::links::build(hashes.iter().copied())
         } else {
             crate::links::build(memtable.inner().keys().map(|k| k.1))
@@ -310,6 +356,8 @@ impl DiskTable {
             partition_pos_offset,
             num_partitions,
             filter_len,
+            level,
+            row_bytes,
         )
         .await?;
 
@@ -518,10 +566,15 @@ async fn write_footer(
     offset: u32,
     num_partitions: u64,
     filter_len: u32,
+    level: u8,
+    row_bytes: u64,
 ) -> anyhow::Result<u64> {
     let mut padding = [0; 57];
     padding[..4].copy_from_slice(b"BLM1");
     padding[4..8].copy_from_slice(&filter_len.to_le_bytes());
+    padding[8..12].copy_from_slice(b"LVL1");
+    padding[12] = level;
+    padding[13..21].copy_from_slice(&row_bytes.to_le_bytes());
     let footer = Footer {
         version: 2,
         num_partitions: num_partitions as u16,

@@ -161,6 +161,16 @@ async fn main() -> Result<()> {
             #[cfg(feature = "bench-metrics")]
             let stats = {
                 let m = gravel::metrics::take();
+                if quick {
+                    assert!(heap > 0 && m.runs >= n && m.groups > 0);
+                    match case {
+                        Case::Newest | Case::Oldest | Case::Scan8 => assert!(m.reads >= n),
+                        // Leave room for collisions, but catch reading every
+                        // predecessor group or dropping the ordinal filter.
+                        Case::ScanMiss if runs == 8 => assert!(m.reads <= n / 16),
+                        _ => {}
+                    }
+                }
                 format!("{heap},{},{},{}", m.runs, m.groups, m.reads)
             };
             #[cfg(not(feature = "bench-metrics"))]

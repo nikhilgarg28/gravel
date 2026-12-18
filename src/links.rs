@@ -19,20 +19,53 @@ fn bits(hash: u64) -> u64 {
     mask
 }
 
-pub(crate) fn build(hashes: impl Iterator<Item = u64> + Clone) -> Vec<u64> {
-    // Hashes are contiguous within a partition. Count distinct keys so a
-    // long list costs no more space than a singleton.
-    let mut last = None;
-    let keys = hashes.filter(move |h| last.replace(*h) != Some(*h));
-    let needed = (keys.clone().count() * 10).div_ceil(64).max(1);
-    // Round to a few common sizes so nearby run sizes can share lines.
+/// Size once from the input counts and insert while merging. The count
+/// recorded for the next generation excludes overwritten and retired keys.
+pub(crate) struct FilterBuilder {
+    words: Vec<u64>,
+    last: Option<u64>,
+    keys: u64,
+}
+
+fn filter_words(keys: u64) -> u64 {
+    let needed = (keys * 10).div_ceil(64).max(1);
     let step = (needed.next_power_of_two() / 4).max(1);
-    let words = needed.next_multiple_of(step);
-    let mut filter = vec![0; words];
-    for h in keys {
-        filter[bucket(h, words)] |= bits(h);
+    needed.next_multiple_of(step)
+}
+
+impl FilterBuilder {
+    pub(crate) fn new(bound: u64) -> anyhow::Result<Self> {
+        let words = filter_words(bound);
+        anyhow::ensure!(words <= u64::from(u32::MAX) / 8, "filter too large");
+        Ok(Self {
+            words: vec![0; words as usize],
+            last: None,
+            keys: 0,
+        })
     }
-    filter
+
+    pub(crate) fn insert(&mut self, hash: u64) {
+        // Ordinals are consecutive in merge order.
+        if self.last.replace(hash) != Some(hash) {
+            self.keys += 1;
+            let i = bucket(hash, self.words.len());
+            self.words[i] |= bits(hash);
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> (Vec<u64>, u64) {
+        // For even n, bucket(h, n) / 2 == bucket(h, n / 2).
+        // Fold in place when overwrites or tombstones shrank the output.
+        let target = filter_words(self.keys) as usize;
+        while self.words.len() % 2 == 0 && self.words.len() / 2 >= target {
+            let half = self.words.len() / 2;
+            for i in 0..half {
+                self.words[i] = self.words[2 * i] | self.words[2 * i + 1];
+            }
+            self.words.truncate(half);
+        }
+        (self.words, self.keys)
+    }
 }
 
 #[repr(align(64))]
@@ -48,7 +81,7 @@ struct Band {
 }
 
 impl Band {
-    fn push(&mut self, table: Arc<DiskTable>, filter: &[u64]) {
+    fn push(&mut self, table: Arc<DiskTable>, filter: impl ExactSizeIterator<Item = u64>) {
         let lane = self.tables.len();
         let old_width = lane.next_power_of_two();
         let width = (lane + 1).next_power_of_two();
@@ -65,7 +98,7 @@ impl Band {
             }
             self.lines = lines;
         }
-        for (i, &word) in filter.iter().enumerate() {
+        for (i, word) in filter.enumerate() {
             let j = i * width + lane;
             self.lines[j / 8].0[j % 8] = word;
         }
@@ -101,10 +134,10 @@ impl Runs {
         if !link {
             filter.clear();
         }
-        self.append(Arc::new(table), &filter);
+        self.append(Arc::new(table), filter.into_iter());
     }
 
-    fn append(&mut self, table: Arc<DiskTable>, filter: &[u64]) {
+    fn append(&mut self, table: Arc<DiskTable>, filter: impl ExactSizeIterator<Item = u64>) {
         if self
             .0
             .last()
@@ -220,18 +253,43 @@ impl Runs {
                         result.push(replacement.take().unwrap(), link);
                     }
                     if !span.contains(&i) {
-                        let filter: Vec<_> = (0..band.words)
-                            .map(|j| {
-                                let slot = j * width + band.first + lane;
-                                band.lines[slot / 8].0[slot % 8]
-                            })
-                            .collect();
-                        result.append(table.clone(), &filter);
+                        let filter = (0..band.words).map(|j| {
+                            let slot = j * width + band.first + lane;
+                            band.lines[slot / 8].0[slot % 8]
+                        });
+                        result.append(table.clone(), filter);
                     }
                 }
             }
             base = end;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folded_filters_match_direct_construction() {
+        for bound in [1, 19, 63, 1000, 32_768] {
+            for n in [0, 1, 17, 60, 1000].into_iter().filter(|n| *n <= bound) {
+                let mut builder = FilterBuilder::new(bound).unwrap();
+                let hashes = (0..n).map(|i| crate::utils::hash(&i.to_le_bytes()));
+                for hash in hashes.clone() {
+                    builder.insert(hash);
+                    builder.insert(hash);
+                }
+                let (words, count) = builder.finish();
+                assert_eq!(count, n);
+                let mut expected = vec![0; words.len()];
+                for hash in hashes {
+                    expected[bucket(hash, words.len())] |= bits(hash);
+                }
+                assert_eq!(words, expected);
+                assert!(words.len() as u64 <= 3 * filter_words(n));
+            }
+        }
     }
 }

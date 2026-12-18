@@ -20,6 +20,7 @@ pub struct DiskTable {
     pub(crate) level: u8,
     pub(crate) row_bytes: u64,
     pub(crate) filter: Vec<u64>,
+    key_count: u64,
     id: TableId,
     num_partitions: u64,
     l0_efs: Vec<EF>,
@@ -191,6 +192,21 @@ impl DiskTable {
         crate::metrics::observe(id, |m| {
             m.groups += l1_groups.iter().map(Vec::len).sum::<usize>();
         });
+        let rows = l1_groups
+            .iter()
+            .flatten()
+            .map(|g| u64::from(g.num_entries))
+            .sum::<u64>();
+        let key_count = if &footer._padding[21..25] == b"KEY1" {
+            let keys = u64::from_le_bytes(footer._padding[25..33].try_into()?);
+            ensure!(keys <= rows, "invalid key count");
+            keys
+        } else if filter_len > 0 {
+            // Older filters allocated at least ten bits per distinct hash.
+            rows.min(filter_len as u64 * 8 / 10)
+        } else {
+            rows
+        };
         let l1_groups = Index::build(
             l1_groups,
             &partition_index_footers,
@@ -212,6 +228,7 @@ impl DiskTable {
             row_bytes,
             file_bytes: data_len + index.len() as u64 + 12,
             filter,
+            key_count,
             id,
             num_partitions,
             l0_efs,
@@ -274,13 +291,19 @@ impl DiskTable {
         let mut partition_footers = Vec::with_capacity(num_partitions as usize);
         let mut data_offset = 0u32;
         let mut index_offset = 0u32;
-        let mut hashes = Vec::new();
-        let mut groups = Vec::new();
+        let mut previous = None;
+        let active_keys = memtable
+            .inner()
+            .keys()
+            .filter(|k| previous.replace(k.1) != Some(k.1))
+            .count() as u64;
+        let bound = inputs.iter().map(|t| t.key_count).sum::<u64>() + active_keys;
+        let mut filter = crate::links::FilterBuilder::new(bound)?;
         let mut sigs = Vec::new();
         let mut entries = Vec::with_capacity(28);
 
         for partition in 0..num_partitions {
-            groups.clear();
+            let offset = index_offset;
             sigs.clear();
             let start = (partition, 0, Bytes::new(), 0);
             let end = (partition + 1, 0, Bytes::new(), 0);
@@ -316,10 +339,8 @@ impl DiskTable {
                         if bottom && matches!(v, Value::Tombstone) {
                             continue;
                         }
-                        if hashes.last() != Some(&h) {
-                            hashes.push(h);
-                        }
                     }
+                    filter.insert(h);
                     if entries.is_empty() {
                         sigs.push(combine(h, o));
                     }
@@ -335,17 +356,17 @@ impl DiskTable {
                 data_offset = data_offset
                     .checked_add(size.try_into()?)
                     .context("table exceeds 32-bit offsets")?;
-                groups.push(Group {
+                let group = Group {
                     l2_offset,
                     num_entries: entries.len() as u8,
                     fps,
                     frame_bytes: [0; 3],
-                });
+                };
+                group.write(&mut index_writer).await?;
             }
-            let offset = index_offset;
             let mut num_ef_bytes = 0;
-            if !groups.is_empty() {
-                let bytes = write_groups(&mut index_writer, &groups).await?;
+            if !sigs.is_empty() {
+                let bytes = sigs.len() * size_of::<Group>();
                 num_ef_bytes = u32::try_from(EF::build(&sigs).write(&mut index_writer).await?)?;
                 index_offset = index_offset
                     .checked_add(bytes.try_into()?)
@@ -354,15 +375,12 @@ impl DiskTable {
             }
             partition_footers.push(PartitionIndexFooter {
                 offset,
-                num_groups: groups.len() as u32,
+                num_groups: sigs.len().try_into()?,
                 num_ef_bytes,
             });
         }
-        let filter = if !inputs.is_empty() || bottom {
-            crate::links::build(hashes.iter().copied())
-        } else {
-            crate::links::build(memtable.inner().keys().map(|k| k.1))
-        };
+        drop(sigs);
+        let (filter, key_count) = filter.finish();
         let filter_len = u32::try_from(filter.len() * 8)?;
         let partition_pos_offset = index_offset
             .checked_add(filter_len)
@@ -380,6 +398,7 @@ impl DiskTable {
             filter_len,
             level,
             row_bytes,
+            key_count,
         )
         .await?;
 
@@ -560,13 +579,6 @@ impl Group {
     }
 }
 
-async fn write_groups(writer: &mut BufWriter<File>, groups: &[Group]) -> anyhow::Result<u64> {
-    for group in groups {
-        group.write(writer).await?;
-    }
-    Ok(groups.len() as u64 * std::mem::size_of::<Group>() as u64)
-}
-
 async fn write_partition_footers(
     writer: &mut BufWriter<File>,
     footers: &[PartitionIndexFooter],
@@ -590,6 +602,7 @@ async fn write_footer(
     filter_len: u32,
     level: u8,
     row_bytes: u64,
+    key_count: u64,
 ) -> anyhow::Result<u64> {
     let mut padding = [0; 57];
     padding[..4].copy_from_slice(b"BLM1");
@@ -597,6 +610,8 @@ async fn write_footer(
     padding[8..12].copy_from_slice(b"LVL1");
     padding[12] = level;
     padding[13..21].copy_from_slice(&row_bytes.to_le_bytes());
+    padding[21..25].copy_from_slice(b"KEY1");
+    padding[25..33].copy_from_slice(&key_count.to_le_bytes());
     let footer = Footer {
         version: 2,
         num_partitions: num_partitions as u16,

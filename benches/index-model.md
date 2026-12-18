@@ -73,7 +73,7 @@ validated fallback before shipping.
 
 ## What to test next
 
-Keep full indexes by default. First compare at fixed total RAM on a trace
+Gravel now defaults to offsets at every level. Compare the modes at fixed total RAM on a trace
 that includes repeats, missing ordinals, scans, writes and eviction.
 Measure page misses, decoded bytes pinned, actual SSD bytes and p99,
 including reads that reach several runs. If a large cold base dominates

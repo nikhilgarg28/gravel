@@ -23,16 +23,17 @@ impl Default for Compaction {
 
 /// Which fingerprint groups to retain in the heap. Level zero covers
 /// every run. Positive thresholds keep newly flushed runs fully indexed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexResidency {
-    #[default]
     Full,
-    Offsets {
-        min_level: u8,
-    },
-    Paged {
-        min_level: u8,
-    },
+    Offsets { min_level: u8 },
+    Paged { min_level: u8 },
+}
+
+impl Default for IndexResidency {
+    fn default() -> Self {
+        Self::Offsets { min_level: 0 }
+    }
 }
 
 /// Destructive FIFO eviction for disposable caches only. Limits apply to
@@ -73,7 +74,7 @@ impl DBOptions {
             link_runs: true,
             cache_limits: None,
             compaction: Compaction::default(),
-            index_residency: IndexResidency::Full,
+            index_residency: IndexResidency::default(),
             data_dir,
             max_memtables,
             max_memtable_size,

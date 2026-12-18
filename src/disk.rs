@@ -83,7 +83,7 @@ impl DiskTable {
                     <= pos_offset,
                 "bad index range"
             );
-            let mut groups = Vec::new();
+            let mut groups = Vec::with_capacity(footer.num_groups as usize);
             for i in 0..footer.num_groups {
                 let start = part_start + i as usize * 64;
                 let end = start + 64;
@@ -217,9 +217,7 @@ impl DiskTable {
             // Add first entry
             entries.push((key.clone(), *hash, *ordinal, value.clone()));
             sigs.push(combine(*hash, *ordinal));
-            let (fp1, fp2) = utils::fingerprint(*hash, *ordinal);
-            // higher 8 bits are lower 8 bits of fp1 and lower 8 bits are lower 8 bits of fp2
-            fps[idx] = (fp1 << 8) | (fp2 & 0xff);
+            fps[idx] = utils::fingerprint(*hash, *ordinal);
             idx += 1;
 
             // Collect more entries for this group (up to 28 total)
@@ -230,8 +228,7 @@ impl DiskTable {
                 let ((_, h, k, o), v) = next.unwrap();
                 next = iter.next();
                 entries.push((k.clone(), *h, *o, v.clone()));
-                let (fp1, fp2) = utils::fingerprint(*h, *o);
-                fps[idx] = (fp1 << 8) | (fp2 & 0xff);
+                fps[idx] = utils::fingerprint(*h, *o);
                 idx += 1;
             }
 
@@ -358,14 +355,49 @@ async fn write_data(
 // compile time assert that the struct is exactly 64 bytes
 const _: () = assert!(std::mem::size_of::<Group>() == 64, "Group must be 64 bytes",);
 #[derive(Debug, Clone)]
-#[repr(C, packed)]
+// Align each in-memory group to one cache line. The v2 wire layout
+// is encoded explicitly by write/read_sync and remains unchanged.
+#[repr(C, align(64))]
 struct Group {
-    _padding: [u8; 3], // 3 bytes to make it 64 bytes
     l2_offset: u32,
     num_entries: u8,
+    _padding: [u8; 3],
     fps: [u16; 28],
 }
 impl Group {
+    // The last vector overlaps the preceding four lanes. OR'ing the masks
+    // keeps the result identical to a scalar comparison of the occupied slots.
+    #[inline]
+    fn contains<const MASK: u16>(&self, needle: u16) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is baseline on x86-64. Each unaligned load reads
+            // eight initialized u16s at a fixed offset in a 28-element array.
+            // The final load covers elements 20..28, including any padding.
+            let matches = unsafe {
+                let mask = _mm_set1_epi16(MASK as i16);
+                let target = _mm_set1_epi16((needle & MASK) as i16);
+                let compare = |offset: usize| {
+                    let lanes = _mm_loadu_si128(self.fps.as_ptr().add(offset).cast());
+                    _mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(lanes, mask), target)) as u64
+                };
+                compare(0) | (compare(8) << 16) | (compare(16) << 32) | (compare(20) << 40)
+            };
+            // Two bits per lane. A real zero fingerprint must never match padding.
+            matches & ((1u64 << (2 * self.num_entries)) - 1) != 0
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.contains_scalar::<MASK>(needle)
+    }
+
+    #[cfg(any(test, not(target_arch = "x86_64")))]
+    fn contains_scalar<const MASK: u16>(&self, needle: u16) -> bool {
+        self.fps[..usize::from(self.num_entries)]
+            .iter()
+            .any(|&fp| (fp & MASK) == (needle & MASK))
+    }
+
     /// Write takes a writer
     async fn write(&self, writer: &mut BufWriter<File>) -> anyhow::Result<u64> {
         writer.write_all(&self._padding.as_slice()).await?;
@@ -662,13 +694,12 @@ impl ROTable for DiskTable {
         // Compute partition and hash
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.runs += 1);
-        let partition = utils::partition(key, self.num_partitions);
         let key_hash = utils::hash(key);
+        let partition = utils::partition_from_hash(key_hash, self.num_partitions);
 
         // Compute signature
         let signature = combine(key_hash, ordinal);
-        let (fp1, fp2) = utils::fingerprint(key_hash, ordinal);
-        let fp = (fp1 << 8) | (fp2 & 0xff);
+        let fp = utils::fingerprint(key_hash, ordinal);
 
         // Get partition's EF and groups
         let ef = &self.l0_efs[partition as usize];
@@ -687,16 +718,7 @@ impl ROTable for DiskTable {
         for group in &groups[start..end] {
             #[cfg(feature = "bench-metrics")]
             crate::metrics::record(|m| m.groups += 1);
-            // Check fingerprint for early termination
-            let mut fingerprint_match = false;
-            for i in 0..group.num_entries as usize {
-                if group.fps[i] == fp {
-                    fingerprint_match = true;
-                    break;
-                }
-            }
-
-            if fingerprint_match {
+            if group.contains::<0xffff>(fp) {
                 // read group data
                 let entries = self.read_group(group).await?;
                 // search for exact match
@@ -723,8 +745,8 @@ impl ROTable for DiskTable {
         }
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.runs += 1);
-        let partition = utils::partition(key, self.num_partitions);
         let key_hash = utils::hash(key);
+        let partition = utils::partition_from_hash(key_hash, self.num_partitions);
 
         // Compute signature range
         let sig_min = combine(key_hash, o_min);
@@ -744,6 +766,11 @@ impl ROTable for DiskTable {
         for group in &groups[start..end] {
             #[cfg(feature = "bench-metrics")]
             crate::metrics::record(|m| m.groups += 1);
+            // The predecessor group often belongs to an unrelated key,
+            // especially in older runs. Only a full key comparison proves a hit.
+            if !group.contains::<0xff00>(utils::key_tag(key_hash)) {
+                continue;
+            }
             // Read and parse group data
             let entries = self.read_group(group).await?;
 
@@ -796,6 +823,41 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
 
+    #[test]
+    fn fingerprint_filter_matches_scalar_for_every_length_and_lane() {
+        assert_eq!(std::mem::align_of::<Group>(), 64);
+        for n in 0..=28 {
+            let mut group = Group {
+                num_entries: n,
+                l2_offset: 0,
+                _padding: [0; 3],
+                fps: [0; 28],
+            };
+            for (i, fp) in group.fps[..n as usize].iter_mut().enumerate() {
+                *fp = (i as u16 + 1) * 0x0101;
+            }
+            for i in 0..=29u16 {
+                for needle in [i * 0x0101, i << 8, 0xffff] {
+                    assert_eq!(
+                        group.contains::<0xffff>(needle),
+                        group.contains_scalar::<0xffff>(needle)
+                    );
+                    assert_eq!(
+                        group.contains::<0xff00>(needle),
+                        group.contains_scalar::<0xff00>(needle)
+                    );
+                }
+            }
+            for slot in 0..n as usize {
+                let old = group.fps[slot];
+                group.fps[slot] = 0;
+                assert!(group.contains::<0xffff>(0));
+                assert!(group.contains::<0xff00>(0x00ff));
+                group.fps[slot] = old;
+            }
+        }
+    }
+
     fn create_test_memtable(
         id: TableId,
         num_partitions: u64,
@@ -811,6 +873,44 @@ mod tests {
             id,
             num_partitions,
             data,
+        }
+    }
+
+    #[tokio::test]
+    async fn fingerprint_collisions_still_require_an_exact_key() {
+        // Both keys have v2 fingerprint 0x5822 at ordinal zero. With one
+        // partition the stored key precedes the missing key in the same group.
+        let stored = Bytes::from("key126");
+        let absent = Bytes::from("key343");
+        assert!(utils::hash(&stored) < utils::hash(&absent));
+        for key in [&stored, &absent] {
+            assert_eq!(utils::fingerprint(utils::hash(key), 0), 0x5822);
+        }
+
+        let dir = TempDir::new().unwrap();
+        let id = TableId::new();
+        let memtable = create_test_memtable(id, 1, vec![((stored, 0), Value::Tombstone)]);
+        DiskTable::build(dir.path().to_owned(), id, &memtable)
+            .await
+            .unwrap();
+        let table = DiskTable::open(id, dir.path().to_owned()).await.unwrap();
+        #[cfg(feature = "bench-metrics")]
+        crate::metrics::take();
+        assert!(table.get(&absent, 0).await.unwrap().is_none());
+        assert!(table.scan(&absent, 0, 7, None).await.unwrap().is_empty());
+        #[cfg(feature = "bench-metrics")]
+        {
+            assert_eq!(crate::metrics::take().reads, 2);
+            let unrelated = Bytes::from("key0");
+            assert!(
+                table
+                    .scan(&unrelated, 0, u64::MAX, None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let counts = crate::metrics::take();
+            assert_eq!((counts.groups, counts.reads), (1, 0));
         }
     }
 

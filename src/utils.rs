@@ -1,29 +1,49 @@
 use xxhash_rust::xxh3::xxh3_64;
 
-// we use xxh3_64 to hash the key
 pub fn hash(key: &[u8]) -> u64 {
-    xxh3_64(key.as_ref())
+    xxh3_64(key)
 }
 
-/// Partition the key into a range of 0..modulo
-/// This uses variant of regular key hash and isn't correlated
-/// with the regular hash.
 pub fn partition(key: &[u8], modulo: u64) -> u64 {
-    let h = hash(key);
-    // xor lower 32 bits with higher 32 bits and vice versa
-    let lower = h & 0xffffffff;
-    let higher = h >> 32;
-    let phash = h ^ higher ^ (lower << 32);
-    phash % modulo
+    partition_from_hash(hash(key), modulo)
 }
 
-pub fn fingerprint(keyhash: u64, ordinal: u64) -> (u16, u16) {
-    // fp1 is the lower 16 bits of the key hash
-    let fp1 = keyhash & 0xffff;
-    // fp2 is the lower 16 bits of the hash of (keyhash, ordinal)
-    let mut buf = vec![0u8; 16];
-    buf[0..8].copy_from_slice(&keyhash.to_le_bytes());
-    buf[8..16].copy_from_slice(&ordinal.to_le_bytes());
-    let fp2 = hash(&buf) & 0xffff;
-    (fp1 as u16, fp2 as u16)
+pub fn partition_from_hash(h: u64, modulo: u64) -> u64 {
+    (h ^ h.rotate_left(32)) % modulo
+}
+
+/// The high byte is shared by all ordinals of one key.
+pub fn key_tag(key_hash: u64) -> u16 {
+    (key_hash as u16) << 8
+}
+
+pub fn fingerprint(key_hash: u64, ordinal: u64) -> u16 {
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&key_hash.to_le_bytes());
+    buf[8..].copy_from_slice(&ordinal.to_le_bytes());
+    key_tag(key_hash) | (hash(&buf) as u16 & 0xff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_v2_routing_and_fingerprint_bytes() {
+        for h in [0, 1, 0x12345678abcdef90, u64::MAX] {
+            for partitions in [1, 13, 64, 65535] {
+                assert_eq!(
+                    partition_from_hash(h, partitions),
+                    (h ^ (h >> 32) ^ (h << 32)) % partitions
+                );
+            }
+            for ordinal in [0u64, 1, 42, u64::MAX] {
+                let pair = [h.to_le_bytes(), ordinal.to_le_bytes()].concat();
+                assert_eq!(
+                    fingerprint(h, ordinal).to_be_bytes(),
+                    [h as u8, hash(&pair) as u8]
+                );
+            }
+        }
+    }
 }

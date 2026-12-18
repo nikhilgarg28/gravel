@@ -52,6 +52,12 @@ impl DB {
             options.wal_fsync_interval_ms != Some(0),
             "zero WAL sync interval"
         );
+        if let Some(limits) = options.cache_limits {
+            ensure!(
+                limits.max_runs > 0 && limits.max_bytes > 0,
+                "zero cache limit"
+            );
+        }
         let dir = &options.data_dir;
         fs::create_dir_all(dir).await?;
         let lock = std::fs::File::options()
@@ -64,7 +70,7 @@ impl DB {
             .context("database directory already in use")?;
         let mut runs = Runs::default();
         let mut pending = VecDeque::new();
-        let (manifest, wal, wal_bytes, active) =
+        let (mut manifest, wal, wal_bytes, active) =
             if let Some(manifest) = ManifestData::load(&options).await? {
                 for &id in &manifest.table_ids {
                     let table = DiskTable::open(id, dir.clone())
@@ -126,6 +132,35 @@ impl DB {
                 manifest.publish().await?;
                 (manifest, wal, 0, Memtable::new(id, options.num_partitions))
             };
+        let retired = runs.trim(options.cache_limits);
+        if retired != 0 {
+            manifest.table_ids.drain(..retired);
+            manifest.publish().await?;
+        }
+        if options.cache_limits.is_some() {
+            // A crash after publishing an eviction may leave obsolete files.
+            let first = manifest
+                .table_ids
+                .first()
+                .or(manifest.sealed_memtable_ids.first())
+                .or(manifest.active_memtable_id.as_ref())
+                .unwrap()
+                .as_u64();
+            let mut files = fs::read_dir(dir).await?;
+            while let Some(file) = files.next_entry().await? {
+                let name = file.file_name();
+                let Some((id, suffix)) = name.to_str().and_then(|n| n.split_once('.')) else {
+                    continue;
+                };
+                if matches!(suffix, "index.grvl" | "data.grvl" | "wal")
+                    && id
+                        .parse::<u64>()
+                        .is_ok_and(|n| n != 0 && n < first && id == n.to_string())
+                {
+                    fs::remove_file(file.path()).await?;
+                }
+            }
+        }
         let sealed = Arc::new(pending.iter().map(|(m, _)| m.clone()).collect());
         let db = Self(Arc::new(Inner {
             writer: Mutex::new(Writer {
@@ -303,24 +338,44 @@ impl Inner {
                 DiskTable::open(id, dir.clone()).await
             }
             .await;
+            // Only the builder mutates immutable runs. Assemble the next
+            // snapshot without holding either lock during filter interleaving.
+            let mut runs = self.view.read().await.runs.as_ref().clone();
+            let options = self.writer.lock().await.manifest.options.clone();
+            let disk = match result {
+                Ok(table) => table,
+                Err(err) => return self.writer.lock().await.record(Err(err)),
+            };
+            runs.push(disk, options.link_runs);
+            let retired = runs.trim(options.cache_limits);
             let mut writer = self.writer.lock().await;
             writer.check()?;
-            let disk = writer.record(result)?;
             // Writes may have rotated more WALs during the build. Start from
             // the current manifest, never the one at build start.
             let mut next = writer.manifest.clone();
             next.table_ids.push(id);
+            let obsolete: Vec<_> = next.table_ids.drain(..retired).collect();
             next.sealed_memtable_ids.remove(0);
             next.cumulative_crc32 = crc;
             writer.record(next.publish().await)?;
             {
                 let mut view = self.view.write().await;
-                Arc::make_mut(&mut view.runs).push(disk, next.options.link_runs);
+                view.runs = Arc::new(runs);
                 Arc::make_mut(&mut view.sealed).pop_front();
             }
             writer.manifest = next;
             writer.pending.pop_front();
             drop(writer);
+            // Publication is durable. Readers that pinned the old snapshot
+            // still own open file descriptors, even after unlink.
+            for table in obsolete {
+                for kind in ["index", "data"] {
+                    let path = dir.join(format!("{table}.{kind}.grvl"));
+                    if let Err(err) = fs::remove_file(&path).await {
+                        return self.writer.lock().await.record(Err(err.into()));
+                    }
+                }
+            }
             // No reachable manifest needs this log anymore.
             if let Err(err) = fs::remove_file(dir.join(format!("{id}.wal"))).await {
                 eprintln!("failed to remove obsolete WAL {id}: {err}");

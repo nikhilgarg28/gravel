@@ -237,6 +237,7 @@ pub mod fbs {
 
             Ok(DBOptions {
                 link_runs: true,
+                cache_limits: None,
                 data_dir,
                 max_memtables,
                 max_memtable_size,

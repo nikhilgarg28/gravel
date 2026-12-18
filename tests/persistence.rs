@@ -389,3 +389,59 @@ async fn legacy_v2_without_a_filter_is_always_considered() {
         Some("value".into())
     );
 }
+
+#[tokio::test]
+async fn cache_only_evicts_a_prefix_and_recovers_interrupted_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = options(&dir);
+    opts.cache_limits = Some(gravel::CacheLimits {
+        max_runs: 5,
+        max_bytes: u64::MAX,
+    });
+    let db = DB::open(opts.clone()).await.unwrap();
+    for i in 0..13 {
+        let mut b = WriteBatch::new();
+        b.set("list".into(), i, "value".into(), None);
+        if i == 2 {
+            b.set("deleted".into(), 0, "stale".into(), None);
+        }
+        if i == 4 {
+            b.delete("deleted".into(), 0);
+        }
+        db.update(b).await.unwrap();
+        db.flush().await.unwrap();
+        if i >= 4 {
+            assert!(db.get(&"deleted".into(), 0).await.unwrap().is_none());
+        }
+        let rows = db.scan(&"list".into(), 0, 100, None).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            (i.saturating_sub(4)..=i).collect::<Vec<_>>()
+        );
+    }
+    drop(db);
+    let stale = dir.path().join("2.data.grvl");
+    std::fs::write(&stale, b"orphan").unwrap();
+    let db = DB::open(opts.clone()).await.unwrap();
+    assert!(!stale.exists());
+    assert_eq!(
+        db.scan(&"list".into(), 0, 100, None).await.unwrap().len(),
+        5
+    );
+    drop(db);
+    opts.cache_limits.as_mut().unwrap().max_bytes = 1;
+    let db = DB::open(opts.clone()).await.unwrap();
+    assert!(
+        db.scan(&"list".into(), 0, 100, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.update(batch("too", "big")).await.unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+    opts.cache_limits = None;
+    let db = DB::open(opts).await.unwrap();
+    assert!(db.get(&"too".into(), 1).await.unwrap().is_none());
+    assert!(!dir.path().join("14.index.grvl").exists());
+}

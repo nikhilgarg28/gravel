@@ -53,3 +53,8 @@ harness = false
 [[bench]]
 name = "tiers"
 harness = false
+
+[[bench]]
+name = "residency"
+harness = false
+required-features = ["bench-metrics"]

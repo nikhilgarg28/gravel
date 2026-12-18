@@ -5,10 +5,10 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 lookup, or scan a range of ordinals within one key.
 
 Immutable tables group records by key hash, key and ordinal. A compact
-Elias–Fano index locates groups. By default Gravel keeps each group's
-four-byte data offset, reads the candidate compressed block and verifies
-the full key and ordinal. Full and paged indexes can also reject candidates
-using 28 fingerprints per 64-byte group. In those modes scans check the
+Elias–Fano index locates groups. By default Gravel keeps four-byte
+group offsets for one bottommost run per shard. All other runs can
+reject candidates before reading and decompressing the data block
+using 28 fingerprints per 64-byte group. With fingerprints, scans check the
 high byte first, then the full fingerprints for ranges of up to 16
 ordinals. Comparisons use SSE2 on x86-64 and a scalar loop elsewhere.
 
@@ -162,15 +162,30 @@ sets. The input byte ceiling limits automatic merge work. Peak RAM depends on th
 
 ## Index residency
 
-Choose `DBOptions::index_residency` on open. The setting applies to all
-existing and newly built runs at or above `min_level`. Zero includes fresh
-flushes. Lower levels always retain full groups. All modes keep the
-Elias–Fano directory in memory and honor `link_runs`.
+The default `IndexResidency::Bottommost` keeps only group offsets for
+**one run per nonempty shard**. Gravel selects the highest numbered level
+and, within that level, the oldest run in manifest order. Every other
+run retains full fingerprints. An empty shard has no index. A single
+run qualifies even at level zero. A FIFO cache with only level-zero runs
+therefore keeps offsets for its oldest run.
+
+Gravel chooses the run on open and updates it as flushes, promotions and
+FIFO evictions publish new snapshots. A promotion can pass an oversized
+older file, in which case Gravel reloads the older file's fingerprints
+from its checked index. FIFO retirement can extract offsets directly
+from resident groups. Existing readers keep their previous view.
+
+Set `DBOptions::index_residency` on open to override this choice without
+rewriting any run. For example, `IndexResidency::Offsets { min_level: 0 }`
+uses offsets everywhere. Explicit thresholds cover **every** run at or
+above the selected level. Shallower runs retain full groups. All modes
+keep the Elias–Fano directory resident and honor `link_runs`.
 
 | Mode | What stays resident | Cost of a point probe after Bloom filtering |
 | --- | --- | --- |
+| `Bottommost` (default) | Offsets in one run, full groups elsewhere | Exact predecessor in the bottom run, fingerprint filtering elsewhere |
 | `Full` | 64-byte fingerprint groups | Fingerprint matches proceed to data |
-| `Offsets { min_level }` (default at 0) | Four-byte data offsets plus partition boundaries | Exact predecessor, then a data lookup even on many misses |
+| `Offsets { min_level }` | Four-byte data offsets plus partition boundaries | Exact predecessor, then a data lookup even on many misses |
 | `Paged { min_level }` | Page checksums and boundary metadata | Exact predecessor, then a checksummed index read of up to 4 KiB before fingerprint filtering |
 
 Offsets work well for dense point hits. For sparse ordinals, an existing
@@ -189,7 +204,8 @@ and group heap capacity. The group capacity in bytes excludes filters,
 Elias–Fano directories, page cache and decoded values. A legacy run with
 a short interior group falls back to full residency in offsets mode.
 
-See [the benchmark report](benches/tiers.md) and
+See [bottommost versus all offsets](benches/residency.md),
+[the tier benchmark](benches/tiers.md) and
 [remaining deployment work](PRODUCTION.md).
 
 ## Standalone storage and persistence

@@ -73,7 +73,8 @@ validated fallback before shipping.
 
 ## What to test next
 
-Gravel now defaults to offsets at every level. Compare the modes at fixed total RAM on a trace
+Gravel defaults to offsets on [one run per shard](residency.md).
+Compare the modes at fixed total RAM on a trace
 that includes repeats, missing ordinals, scans, writes and eviction.
 Measure page misses, decoded bytes pinned, actual SSD bytes and p99,
 including reads that reach several runs. If a large cold base dominates

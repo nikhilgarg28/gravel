@@ -36,6 +36,7 @@ jobs:
           cargo bench --locked --bench shards -- --quick
           cargo bench --locked --bench working_set -- --quick
           cargo bench --locked --bench tiers -- --quick
+          cargo bench --locked --features bench-metrics --bench residency -- --quick
           cargo bench --locked --bench scaling -- --quick
           cargo bench --locked --bench components -- --quick
       - name: Check the minimum supported Rust version

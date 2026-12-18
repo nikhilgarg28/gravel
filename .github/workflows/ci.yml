@@ -25,13 +25,17 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --release
       - name: Verify Linux disk backend and sharded recovery
-        run: cargo test --locked --all-features --test shards -- --nocapture
+        run: cargo test --locked --all-features --test shards --test tiers -- --nocapture
       - name: Verify read benchmark fixtures and metrics
         run: |
           cargo bench --locked --features bench-metrics --bench reads -- --quick
           cargo bench --locked --features bench-metrics --bench reads -- --quick --unlinked
           cargo bench --locked --features bench-metrics --bench reads -- --quick --index-model
+          cargo bench --locked --features bench-metrics --bench reads -- --quick --index-model --paged
+          cargo bench --locked --features bench-metrics --bench reads -- --quick --index-model --offsets
           cargo bench --locked --bench shards -- --quick
+          cargo bench --locked --bench working_set -- --quick
+          cargo bench --locked --bench tiers -- --quick
           cargo bench --locked --bench scaling -- --quick
           cargo bench --locked --bench components -- --quick
       - name: Check the minimum supported Rust version

@@ -57,9 +57,10 @@ fn main() {
             .collect();
         let expected = probe::<0>(&data, &hashes);
         for t in 0..if quick { 1 } else { 5 } {
-            for k in 0..4 {
+            let variants = if cfg!(target_arch = "x86_64") { 4 } else { 1 };
+            for k in 0..variants {
                 let start = Instant::now();
-                let (ahead, hits) = match (k + t) % 4 {
+                let (ahead, hits) = match (k + t) % variants {
                     0 => (0, probe::<0>(&data, &hashes)),
                     1 => (4, probe::<4>(&data, &hashes)),
                     2 => (8, probe::<8>(&data, &hashes)),

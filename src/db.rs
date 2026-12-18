@@ -6,7 +6,6 @@ use crate::table::{GravelTable, ROTable, Table, TableId, Value};
 use anyhow::Result;
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{RwLock, mpsc};
 
@@ -463,7 +462,7 @@ impl Table for DB {
 
         // Apply batch to active memtable
         {
-            let mut memtables_guard = self.memtables.write().await;
+            let memtables_guard = self.memtables.write().await;
             memtables_guard.active.update(batch).await?;
         }
 

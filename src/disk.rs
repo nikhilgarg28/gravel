@@ -270,8 +270,7 @@ impl DiskTable {
 
         // Write partition positions array to index file
         let partition_pos_offset = index_offset;
-        let pos_size = write_partition_footers(&mut index_writer, &partition_footers).await?;
-        index_offset += pos_size as u32;
+        write_partition_footers(&mut index_writer, &partition_footers).await?;
 
         // Write footer to index file
         write_footer(&mut index_writer, partition_pos_offset, num_partitions).await?;

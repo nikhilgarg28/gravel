@@ -391,6 +391,20 @@ impl Group {
         self.contains_scalar::<MASK>(needle)
     }
 
+    #[inline]
+    fn may_contain_range(&self, key_hash: u64, min: u64, max: u64) -> bool {
+        debug_assert!(min <= max);
+        if !self.contains::<0xff00>(utils::key_tag(key_hash)) {
+            return false;
+        }
+        // For short ranges, pay a bounded amount of CPU to avoid fetching
+        // an entire block on a tag collision. Use the span, not the result
+        // limit: sparse keys can have a hit anywhere in the requested range.
+        const MAX_PROBES: u64 = 16;
+        max - min >= MAX_PROBES
+            || (min..=max).any(|o| self.contains::<0xffff>(utils::fingerprint(key_hash, o)))
+    }
+
     #[cfg(any(test, not(target_arch = "x86_64")))]
     fn contains_scalar<const MASK: u16>(&self, needle: u16) -> bool {
         self.fps[..usize::from(self.num_entries)]
@@ -768,7 +782,7 @@ impl ROTable for DiskTable {
             crate::metrics::record(|m| m.groups += 1);
             // The predecessor group often belongs to an unrelated key,
             // especially in older runs. Only a full key comparison proves a hit.
-            if !group.contains::<0xff00>(utils::key_tag(key_hash)) {
+            if !group.may_contain_range(key_hash, o_min, o_max) {
                 continue;
             }
             // Read and parse group data
@@ -874,6 +888,25 @@ mod tests {
             num_partitions,
             data,
         }
+    }
+
+    #[test]
+    fn short_scans_filter_on_both_bytes_including_the_last_ordinal() {
+        let hash = utils::hash(b"sparse");
+        let mut group = Group {
+            num_entries: 1,
+            l2_offset: 0,
+            _padding: [0; 3],
+            fps: [0; 28],
+        };
+        group.fps[0] = utils::fingerprint(hash, u64::MAX);
+        assert!(group.may_contain_range(hash, u64::MAX, u64::MAX));
+        assert!(group.may_contain_range(hash, u64::MAX - 15, u64::MAX));
+        assert!(group.may_contain_range(hash, 0, u64::MAX));
+        // Same key tag, but no matching ordinal in a short range.
+        assert!(!group.may_contain_range(hash, 0, 15));
+        // Wide scans use only the key tag, even for sparse ranges.
+        assert!(group.may_contain_range(hash, 0, 16));
     }
 
     #[tokio::test]

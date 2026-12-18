@@ -7,6 +7,13 @@ lookup, or scan a range of ordinals within one key.
 Immutable tables group records by key hash, key and ordinal. A compact
 Elias–Fano index locates groups. Fingerprints filter candidates before
 Gravel reads a compressed group and checks the full key and ordinal.
+Each 64-byte index group holds up to 28 fingerprints. Scans check the
+high byte of each fingerprint first. For ranges of up to 16 ordinals they also check the full
+fingerprints before reading data. The comparisons use SSE2 on x86-64
+and a scalar loop elsewhere.
+
+See the [read benchmarks](benches/README.md) for commands and
+[measurements across one and eight runs](benches/results.md).
 
 ## Persistence
 

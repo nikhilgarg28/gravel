@@ -1,112 +1,133 @@
 use crate::ef::EliasFanoU128 as EF;
 use crate::error::GravelResult;
-use crate::memtable::ROMemtable;
+use crate::memtable::Memtable;
 use crate::table::{ROTable, TableId, Value};
 use crate::utils;
+use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use uuid::Uuid;
 
-const L2_ALIGNMENT: u64 = 1024; // 1KB
 pub struct DiskTable {
     id: TableId,
     num_partitions: u64,
     l0_efs: Vec<EF>,
     l1_groups: Vec<Vec<Group>>,
-    data_file: File,
-    mmap: Option<memmap2::Mmap>,
-    partition_index_footers: Vec<PartitionIndexFooter>,
+    data_file: Arc<std::fs::File>,
+    data_len: u64,
 }
 
 impl DiskTable {
-    pub async fn open(dir: PathBuf, id: TableId) -> anyhow::Result<Self> {
+    pub async fn open(id: TableId, dir: PathBuf) -> anyhow::Result<Self> {
         let index_path = dir.join(format!("{}.index.grvl", id.as_u64()));
         let data_path = dir.join(format!("{}.data.grvl", id.as_u64()));
 
-        // Open and mmap the index file
-        let index_file = std::fs::File::open(&index_path)?;
-        let mmap = unsafe { memmap2::MmapOptions::new().map(&index_file)? };
+        let index = tokio::fs::read(&index_path).await?;
+        ensure!(index.len() >= 64 + 12, "short index file");
+        let (body, checksum) = index.split_at(index.len() - 4);
+        ensure!(
+            crc32fast::hash(body).to_le_bytes() == checksum,
+            "index checksum mismatch"
+        );
+        let (index, size) = body.split_at(body.len() - 8);
+        let data_len = u64::from_le_bytes(size.try_into()?);
+        let data_file = Arc::new(File::open(data_path).await?.into_std().await);
+        ensure!(
+            data_file.metadata()?.len() == data_len,
+            "data file length mismatch"
+        );
 
         // Read footer from end of index file (last 64 bytes)
-        let footer_slice = &mmap[mmap.len() - 64..];
+        let footer_slice = &index[index.len() - 64..];
         let mut footer_reader = Cursor::new(footer_slice);
         let footer = Footer::read_sync(&mut footer_reader)?;
-        println!("read footer: {:?}", footer);
 
         // Read partition positions array
+        ensure!(
+            footer.version == 2 && footer.num_partitions > 0,
+            "unsupported index format"
+        );
         let pos_offset = footer.partition_pos_offset as usize;
-        let mut partition_index_footer_reader = Cursor::new(&mmap[pos_offset..]);
+        ensure!(
+            pos_offset + 4 + 12 * footer.num_partitions as usize == index.len() - 64,
+            "bad partition offsets"
+        );
+        let mut partition_index_footer_reader = Cursor::new(&index[pos_offset..]);
         let mut count_buf = [0u8; 4];
         std::io::Read::read_exact(&mut partition_index_footer_reader, &mut count_buf)?;
         let count = u32::from_le_bytes(count_buf) as usize;
 
+        ensure!(
+            count == footer.num_partitions as usize,
+            "bad partition count"
+        );
         let mut partition_index_footers = Vec::with_capacity(count);
         for _ in 0..count {
             let footer = PartitionIndexFooter::read(&mut partition_index_footer_reader)?;
             partition_index_footers.push(footer);
         }
-        assert!(partition_index_footers.len() == count);
-        println!(
-            "read partition index footers: {:?}",
-            partition_index_footers
-        );
         let num_partitions = footer.num_partitions as u64;
         let mut l0_efs = Vec::with_capacity(num_partitions as usize);
         let mut l1_groups = Vec::with_capacity(num_partitions as usize);
 
         // Read each partition's L1 groups and L0 EF from index file
-        // Use the actual count from partition_offsets, not num_partitions from footer
-        for (p, footer) in partition_index_footers.iter().enumerate() {
+        for footer in &partition_index_footers {
             let part_start = footer.offset as usize;
+            ensure!(
+                part_start + footer.num_groups as usize * 64 + footer.num_ef_bytes as usize
+                    <= pos_offset,
+                "bad index range"
+            );
             let mut groups = Vec::new();
             for i in 0..footer.num_groups {
                 let start = part_start + i as usize * 64;
                 let end = start + 64;
-                let group_slice = &mmap[start..end];
+                let group_slice = &index[start..end];
                 let mut group_reader = Cursor::new(group_slice);
                 let group = Group::read_sync(&mut group_reader)?;
-                println!("for partition {}, read group: {:?}", p, group);
+                ensure!((1..=28).contains(&group.num_entries), "invalid group size");
                 groups.push(group);
             }
             let ef = if footer.num_ef_bytes > 0 {
                 let ef_start = part_start + footer.num_groups as usize * 64;
-                let ef_slice = &mmap[ef_start..ef_start + footer.num_ef_bytes as usize];
+                let ef_slice = &index[ef_start..ef_start + footer.num_ef_bytes as usize];
                 let mut ef_reader = Cursor::new(ef_slice);
                 EF::read_from_slice(&mut ef_reader)?
             } else {
                 EF::build(&[])
             };
-            println!("for partition {}, read ef: {:?}", p, ef);
 
+            ensure!(ef.len() == groups.len(), "inconsistent group index");
             l0_efs.push(ef);
             l1_groups.push(groups);
         }
-        // Open data file for L2 random access
-        let data_file = tokio::fs::File::open(&data_path).await?;
-
         Ok(Self {
             id,
             num_partitions,
             l0_efs,
             l1_groups,
             data_file,
-            mmap: Some(mmap),
-            partition_index_footers,
+            data_len,
         })
     }
-    pub async fn build(dir: PathBuf, id: TableId, memtable: &ROMemtable) -> anyhow::Result<()> {
+    pub(crate) async fn build(
+        dir: PathBuf,
+        id: TableId,
+        memtable: &Memtable,
+    ) -> anyhow::Result<()> {
         // create the directory if it doesn't exist
         tokio::fs::create_dir_all(&dir).await?;
         tokio::fs::create_dir_all(dir.join("tmp")).await?;
         let uuid = Uuid::new_v4();
 
         // Two files: data file and index file
-        let temp_data_path = dir.join(format!("tmp/{}.data.grvl", uuid.to_string()));
-        let temp_index_path = dir.join(format!("tmp/{}.index.grvl", uuid.to_string()));
+        let temp_data_path = dir.join(format!("tmp/{}.data.grvl", uuid));
+        let temp_index_path = dir.join(format!("tmp/{}.index.grvl", uuid));
         let final_data_path = dir.join(format!("{}.data.grvl", id.as_u64()));
         let final_index_path = dir.join(format!("{}.index.grvl", id.as_u64()));
 
@@ -145,31 +166,21 @@ impl DiskTable {
         while next.is_some() {
             let ((partition, hash, key, ordinal), value) = next.unwrap();
             next = iter.next();
-            println!(
-                "[A] loop, partition: {}, hash: {}, key: {:?}, ordinal: {}, value: {:?}, sig: {:?}",
-                partition,
-                hash,
-                key,
-                ordinal,
-                value,
-                combine(*hash, *ordinal)
-            );
             // Check if partition changed
             if *partition != cur_partition {
                 // Finalize previous partition in index file
                 if !groups.is_empty() {
-                    println!(
-                        "[A] dumping partition {}, at index offset {}",
-                        cur_partition, index_offset
-                    );
                     let groups_size = write_groups(&mut index_writer, &groups).await?;
-                    index_offset += groups_size as u32;
+                    index_offset = index_offset
+                        .checked_add(groups_size.try_into()?)
+                        .context("index too large")?;
                     let ef = EF::build(&sigs);
-                    println!("[A] writing ef with len: {:?}", ef.len());
                     let ef_size = ef.write(&mut index_writer).await?;
                     partition_footers[cur_partition as usize].num_groups = groups.len() as u32;
                     partition_footers[cur_partition as usize].num_ef_bytes = ef_size as u32;
-                    index_offset += ef_size as u32;
+                    index_offset = index_offset
+                        .checked_add(ef_size.try_into()?)
+                        .context("index too large")?;
                 }
 
                 // Set partition positions for skipped partitions
@@ -206,17 +217,8 @@ impl DiskTable {
                 if next.unwrap().0.0 != cur_partition {
                     break;
                 }
-                let ((p, h, k, o), v) = next.unwrap();
+                let ((_, h, k, o), v) = next.unwrap();
                 next = iter.next();
-                println!(
-                    "[B] loop, partition: {}, hash: {}, key: {:?}, ordinal: {}, value: {:?}, sig: {:?}",
-                    p,
-                    h,
-                    k,
-                    o,
-                    value,
-                    combine(*h, *o)
-                );
                 entries.push((k.clone(), *h, *o, v.clone()));
                 let (fp1, fp2) = utils::fingerprint(*h, *o);
                 fps[idx] = (fp1 << 8) | (fp2 & 0xff);
@@ -225,12 +227,10 @@ impl DiskTable {
 
             // Write L2 data group to data file
             let l2_offset = data_offset;
-            println!(
-                "writing entries: {:?} to data file at offset {}",
-                entries, l2_offset
-            );
             let data_size = write_data(&mut data_writer, &entries).await?;
-            data_offset += data_size as u32; // No alignment needed in data file
+            data_offset = data_offset
+                .checked_add(data_size.try_into()?)
+                .context("table exceeds 32-bit offsets")?;
 
             // Create and store group metadata (l2_offset points into data file)
             let group = Group {
@@ -239,22 +239,20 @@ impl DiskTable {
                 fps,
                 _padding: [0; 3],
             };
-            println!("creating group metadata: {:?}", group);
             groups.push(group);
         }
 
         // Finalize last partition in index file
         if !groups.is_empty() {
-            println!(
-                "[B] dumping last partition {} at index offset {}",
-                cur_partition, index_offset
-            );
             let groups_size = write_groups(&mut index_writer, &groups).await?;
-            index_offset += groups_size as u32;
+            index_offset = index_offset
+                .checked_add(groups_size.try_into()?)
+                .context("index too large")?;
             let ef = EF::build(&sigs);
-            println!("[B] writing ef with len: {:?}", ef.len());
             let ef_size = ef.write(&mut index_writer).await?;
-            index_offset += ef_size as u32;
+            index_offset = index_offset
+                .checked_add(ef_size.try_into()?)
+                .context("index too large")?;
             partition_footers[cur_partition as usize].num_groups = groups.len() as u32;
             partition_footers[cur_partition as usize].num_ef_bytes = ef_size as u32;
         }
@@ -278,6 +276,15 @@ impl DiskTable {
         // Flush and close both files
         data_writer.flush().await?;
         index_writer.flush().await?;
+        data_writer.get_ref().sync_all().await?;
+        // The index includes the expected data size. Verify it on open
+        // without having to read the whole data file.
+        index_writer.write_u64_le(data_offset as u64).await?;
+        index_writer.flush().await?;
+        let crc = crc32fast::hash(&tokio::fs::read(&temp_index_path).await?);
+        index_writer.write_u32_le(crc).await?;
+        index_writer.flush().await?;
+        index_writer.get_ref().sync_all().await?;
         drop(data_writer);
         drop(index_writer);
 
@@ -331,17 +338,17 @@ async fn write_data(
     let compressed = zstd::encode_all(Cursor::new(&buffer), 3)?;
 
     // Write compressed size (u32) then compressed data
-    file.write_all(&(compressed.len() as u32).to_le_bytes())
-        .await?;
+    file.write_u32_le(u32::try_from(compressed.len())?).await?;
+    file.write_u32_le(crc32fast::hash(&compressed)).await?;
     file.write_all(&compressed).await?;
 
-    Ok(4 + compressed.len() as u64)
+    Ok(8 + compressed.len() as u64)
 }
 
 // compile time assert that the struct is exactly 64 bytes
 const _: () = assert!(std::mem::size_of::<Group>() == 64, "Group must be 64 bytes",);
 #[derive(Debug, Clone)]
-#[repr(packed)]
+#[repr(C, packed)]
 struct Group {
     _padding: [u8; 3], // 3 bytes to make it 64 bytes
     l2_offset: u32,
@@ -363,26 +370,7 @@ impl Group {
         }
         Ok(std::mem::size_of::<Self>() as u64)
     }
-    /// take a reader and read the group from it
-    fn read(reader: &mut dyn std::io::Read) -> anyhow::Result<Self> {
-        let mut buf = [0u8; std::mem::size_of::<Self>()];
-        reader.read_exact(&mut buf)?;
-        let mut fps = [0u16; 28];
-        for i in 0..28 {
-            let mut data = [0u8; 2];
-            data[0] = buf[8 + i * 2];
-            data[1] = buf[9 + i * 2];
-            fps[i] = u16::from_le_bytes(data);
-        }
-        Ok(Self {
-            _padding: buf[0..3].try_into().unwrap(),
-            l2_offset: u32::from_le_bytes(buf[3..7].try_into().unwrap()),
-            num_entries: buf[7],
-            fps,
-        })
-    }
-
-    /// Synchronous read from a cursor (for mmap)
+    /// Synchronous read from a cursor
     fn read_sync(reader: &mut Cursor<&[u8]>) -> anyhow::Result<Self> {
         let mut buf = [0u8; std::mem::size_of::<Self>()];
         std::io::Read::read_exact(reader, &mut buf)?;
@@ -403,22 +391,16 @@ impl Group {
 }
 
 async fn write_groups(writer: &mut BufWriter<File>, groups: &[Group]) -> anyhow::Result<u64> {
-    println!("writing groups: {:?}", groups);
     for group in groups {
         group.write(writer).await?;
     }
     Ok(groups.len() as u64 * std::mem::size_of::<Group>() as u64)
 }
 
-fn align(value: u64) -> u32 {
-    ((value + L2_ALIGNMENT - 1) / L2_ALIGNMENT) as u32
-}
-
 async fn write_partition_footers(
     writer: &mut BufWriter<File>,
     footers: &[PartitionIndexFooter],
 ) -> anyhow::Result<u64> {
-    println!("writing partition footers: {:?}", footers);
     // Write count as u32
     let mut size = 0;
     writer
@@ -437,12 +419,11 @@ async fn write_footer(
     num_partitions: u64,
 ) -> anyhow::Result<u64> {
     let footer = Footer {
-        version: 1,
+        version: 2,
         num_partitions: num_partitions as u16,
         partition_pos_offset: offset,
         _padding: [0; 57],
     };
-    println!("writing footer: {:?}", footer);
     footer.write(writer).await
 }
 
@@ -452,7 +433,7 @@ const _: () = assert!(
     "Footer must be 64 bytes",
 );
 #[derive(Debug, Clone)]
-#[repr(packed)]
+#[repr(C, packed)]
 struct Footer {
     version: u8,               // 1 byte
     num_partitions: u16,       // 2 bytes
@@ -474,18 +455,7 @@ impl Footer {
         writer.write_all(&self._padding.as_slice()).await?;
         Ok(std::mem::size_of::<Self>() as u64)
     }
-    async fn read(reader: &mut BufReader<File>) -> anyhow::Result<Self> {
-        let mut buf = [0u8; std::mem::size_of::<Self>()];
-        reader.read_exact(&mut buf).await?;
-        Ok(Self {
-            version: buf[0],
-            num_partitions: u16::from_le_bytes(buf[1..3].try_into().unwrap()),
-            partition_pos_offset: u32::from_le_bytes(buf[3..7].try_into().unwrap()),
-            _padding: buf[7..64].try_into().unwrap(),
-        })
-    }
-
-    /// Synchronous read from a cursor (for mmap)
+    /// Synchronous read from a cursor
     fn read_sync(reader: &mut Cursor<&[u8]>) -> anyhow::Result<Self> {
         let mut buf = [0u8; std::mem::size_of::<Self>()];
         std::io::Read::read_exact(reader, &mut buf)?;
@@ -505,24 +475,52 @@ fn combine(a: u64, b: u64) -> u128 {
     ret
 }
 
-/// Read and decompress a group's L2 data
-async fn read_group_data(file: &mut File, l2_offset: u32) -> anyhow::Result<Vec<u8>> {
-    file.seek(tokio::io::SeekFrom::Start(l2_offset as u64))
-        .await?;
+// A cloned descriptor shares its seek position. Use positional reads so
+// concurrent lookups cannot redirect one another between header and payload.
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
 
-    // Read compressed size
-    let mut size_buf = [0u8; 4];
-    file.read_exact(&mut size_buf).await?;
-    let compressed_size = u32::from_le_bytes(size_buf) as usize;
+#[cfg(windows)]
+fn read_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
 
-    // Read compressed data
-    let mut compressed = vec![0u8; compressed_size];
-    file.read_exact(&mut compressed).await?;
-
-    // Decompress
-    let decompressed = zstd::decode_all(compressed.as_slice())?;
-
-    Ok(decompressed)
+impl DiskTable {
+    async fn read_group(&self, group: &Group) -> anyhow::Result<Vec<(Bytes, u64, Value)>> {
+        let file = self.data_file.clone();
+        let offset = group.l2_offset as u64;
+        let data_len = self.data_len;
+        let count = group.num_entries as usize;
+        tokio::task::spawn_blocking(move || {
+            let mut header = [0; 8];
+            read_at(&file, &mut header, offset)?;
+            let size = u32::from_le_bytes(header[..4].try_into()?) as usize;
+            ensure!(offset + 8 + size as u64 <= data_len, "invalid group length");
+            let mut compressed = vec![0; size];
+            read_at(&file, &mut compressed, offset + 8)?;
+            ensure!(
+                crc32fast::hash(&compressed).to_le_bytes() == header[4..],
+                "group checksum mismatch"
+            );
+            let buffer = zstd::decode_all(compressed.as_slice())?;
+            let entries = parse_row_order_entries(&buffer)?;
+            ensure!(entries.len() == count, "invalid record count");
+            Ok(entries)
+        })
+        .await?
+    }
 }
 
 /// Parse row-order entries from decompressed buffer
@@ -616,7 +614,7 @@ fn parse_row_order_entries(buffer: &[u8]) -> anyhow::Result<Vec<(Bytes, u64, Val
 }
 
 #[derive(Debug, Clone)]
-#[repr(packed)]
+#[repr(C, packed)]
 struct PartitionIndexFooter {
     offset: u32,
     num_groups: u32,
@@ -684,9 +682,7 @@ impl ROTable for DiskTable {
 
             if fingerprint_match {
                 // read group data
-                let mut file = self.data_file.try_clone().await?;
-                let decompressed = read_group_data(&mut file, group.l2_offset).await?;
-                let entries = parse_row_order_entries(&decompressed)?;
+                let entries = self.read_group(group).await?;
                 // search for exact match
                 for (k, o, v) in entries {
                     if k == *key && o == ordinal {
@@ -706,7 +702,9 @@ impl ROTable for DiskTable {
         o_max: u64,
         limit: Option<usize>,
     ) -> GravelResult<Vec<(u64, Value)>> {
-        // Compute partition and hash
+        if o_min > o_max || limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let partition = utils::partition(key, self.num_partitions);
         let key_hash = utils::hash(key);
 
@@ -727,9 +725,7 @@ impl ROTable for DiskTable {
         // Check each candidate group
         for group in &groups[start..end] {
             // Read and parse group data
-            let mut file = self.data_file.try_clone().await?;
-            let decompressed = read_group_data(&mut file, group.l2_offset).await?;
-            let entries = parse_row_order_entries(&decompressed)?;
+            let entries = self.read_group(group).await?;
 
             // Filter by exact key match and ordinal range
             for (k, o, v) in entries {
@@ -772,7 +768,7 @@ impl ROTable for DiskTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memtable::ROMemtable;
+    use crate::memtable::Memtable;
     use crate::table::{TableId, Value};
     use bytes::Bytes;
     use std::collections::BTreeMap;
@@ -784,18 +780,17 @@ mod tests {
         id: TableId,
         num_partitions: u64,
         entries: Vec<((Bytes, u64), Value)>,
-    ) -> ROMemtable {
+    ) -> Memtable {
         let mut data = BTreeMap::new();
         for ((key, ordinal), value) in entries {
             let partition = utils::partition(&key, num_partitions);
             let key_hash = utils::hash(&key);
             data.insert((partition, key_hash, key, ordinal), value);
         }
-        ROMemtable {
+        Memtable {
             id,
             num_partitions,
             data,
-            path: PathBuf::new(),
         }
     }
 
@@ -832,7 +827,7 @@ mod tests {
             .unwrap();
 
         // Open
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -862,7 +857,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -896,7 +891,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -929,7 +924,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -953,7 +948,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -987,7 +982,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1037,7 +1032,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1089,7 +1084,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1140,7 +1135,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1182,7 +1177,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1224,7 +1219,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1267,7 +1262,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1302,7 +1297,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1335,7 +1330,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1370,7 +1365,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1413,7 +1408,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1460,7 +1455,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1503,7 +1498,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1552,7 +1547,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1601,7 +1596,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1645,7 +1640,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1689,7 +1684,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1746,7 +1741,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1794,7 +1789,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1830,7 +1825,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1864,7 +1859,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -1954,7 +1949,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2013,7 +2008,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2078,7 +2073,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2129,7 +2124,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2170,7 +2165,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2218,7 +2213,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2257,7 +2252,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2304,7 +2299,7 @@ mod tests {
         // Should handle zero-length keys
         assert!(result.is_ok());
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2334,7 +2329,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2376,7 +2371,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2412,7 +2407,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 
@@ -2448,7 +2443,7 @@ mod tests {
             .await
             .unwrap();
 
-        let disk_table = DiskTable::open(temp_dir.path().to_path_buf(), id)
+        let disk_table = DiskTable::open(id, temp_dir.path().to_path_buf())
             .await
             .unwrap();
 

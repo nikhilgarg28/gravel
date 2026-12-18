@@ -4,7 +4,7 @@ use crate::links::Runs;
 use crate::manifest::ManifestData;
 use crate::memtable::{Memtable, Wal};
 use crate::options::DBOptions;
-use crate::table::{ROTable, Table, TableId, WriteBatch};
+use crate::table::{Table, TableId, WriteBatch};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use std::collections::{BTreeMap, VecDeque};
@@ -217,20 +217,21 @@ impl DB {
     }
 
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
+        let hash = crate::utils::hash(key);
         let (sealed, runs) = {
             let view = self.0.view.read().await;
-            if let Some(value) = view.active.get(key, ordinal).await? {
+            if let Some(value) = view.active.lookup(key, hash, ordinal) {
                 return Ok(value.data());
             }
             (view.sealed.clone(), view.runs.clone())
         };
         for run in sealed.iter().rev() {
-            if let Some(value) = run.get(key, ordinal).await? {
+            if let Some(value) = run.lookup(key, hash, ordinal) {
                 return Ok(value.data());
             }
         }
-        for run in runs.candidates(crate::utils::hash(key)) {
-            if let Some(value) = run.get(key, ordinal).await? {
+        for run in runs.candidates(hash) {
+            if let Some(value) = run.lookup(key, hash, ordinal).await? {
                 return Ok(value.data());
             }
         }
@@ -248,9 +249,10 @@ impl DB {
         if min > max || limit == Some(0) {
             return Ok(Vec::new());
         }
+        let hash = crate::utils::hash(key);
         let (mut rows, sealed, runs) = {
             let view = self.0.view.read().await;
-            let active = view.active.scan(key, min, max, None).await?;
+            let active = view.active.range(key, hash, min, max, None);
             (
                 BTreeMap::from_iter(active),
                 view.sealed.clone(),
@@ -258,12 +260,12 @@ impl DB {
             )
         };
         for run in sealed.iter().rev() {
-            for (ord, value) in run.scan(key, min, max, None).await? {
+            for (ord, value) in run.range(key, hash, min, max, None) {
                 rows.entry(ord).or_insert(value);
             }
         }
-        for run in runs.candidates(crate::utils::hash(key)) {
-            for (ord, value) in run.scan(key, min, max, None).await? {
+        for run in runs.candidates(hash) {
+            for (ord, value) in run.range(key, hash, min, max, None).await? {
                 rows.entry(ord).or_insert(value);
             }
         }

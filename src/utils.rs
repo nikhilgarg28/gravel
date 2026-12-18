@@ -4,6 +4,7 @@ pub fn hash(key: &[u8]) -> u64 {
     xxh3_64(key)
 }
 
+#[cfg(test)]
 pub fn partition(key: &[u8], modulo: u64) -> u64 {
     partition_from_hash(hash(key), modulo)
 }

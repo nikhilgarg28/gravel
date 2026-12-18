@@ -31,11 +31,10 @@ impl Memtable {
 
     pub fn apply(&mut self, entries: &[Entry]) {
         for (key, ordinal, value) in entries {
-            let partition = utils::partition(key, self.num_partitions);
-            self.data.insert(
-                (partition, utils::hash(key), key.clone(), *ordinal),
-                value.clone(),
-            );
+            let hash = utils::hash(key);
+            let partition = utils::partition_from_hash(hash, self.num_partitions);
+            self.data
+                .insert((partition, hash, key.clone(), *ordinal), value.clone());
         }
     }
 
@@ -43,42 +42,54 @@ impl Memtable {
         &self.data
     }
 }
+impl Memtable {
+    #[inline]
+    pub(crate) fn lookup(&self, key: &Bytes, hash: u64, ordinal: u64) -> Option<Value> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let partition = utils::partition_from_hash(hash, self.num_partitions);
+        self.data
+            .get(&(partition, hash, key.clone(), ordinal))
+            .cloned()
+    }
+
+    pub(crate) fn range(
+        &self,
+        key: &Bytes,
+        hash: u64,
+        min: u64,
+        max: u64,
+        limit: Option<usize>,
+    ) -> Vec<(u64, Value)> {
+        if self.data.is_empty() || min > max || limit == Some(0) {
+            return Vec::new();
+        }
+        let partition = utils::partition_from_hash(hash, self.num_partitions);
+        let start = (partition, hash, key.clone(), min);
+        let end = (partition, hash, key.clone(), max);
+        self.data
+            .range(start..=end)
+            .take(limit.unwrap_or(usize::MAX))
+            .map(|((_, _, _, ordinal), v)| (*ordinal, v.clone()))
+            .collect()
+    }
+}
+
 #[async_trait::async_trait]
 impl ROTable for Memtable {
     async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Value>> {
-        let partition = utils::partition(key, self.num_partitions);
-        let key_hash = utils::hash(key);
-        let map_key = (partition, key_hash, key.clone(), ordinal);
-        Ok(self.data.get(&map_key).cloned())
+        Ok(self.lookup(key, utils::hash(key), ordinal))
     }
 
     async fn scan(
         &self,
         key: &Bytes,
-        o_min: u64,
-        o_max: u64,
+        min: u64,
+        max: u64,
         limit: Option<usize>,
     ) -> GravelResult<Vec<(u64, Value)>> {
-        let partition = utils::partition(key, self.num_partitions);
-        let key_hash = utils::hash(key);
-        let mut results: Vec<(u64, Value)> = Vec::new();
-
-        // Use range query on BTreeMap: (partition, key_hash, key, o_min) to (partition, key_hash, key, o_max)
-        let start_key = (partition, key_hash, key.clone(), o_min);
-        let end_key = (partition, key_hash, key.clone(), o_max);
-
-        // BTreeMap range: start_key (inclusive) to end_key (inclusive)
-        for ((_, _, _, ord), value) in self.data.range(start_key..=end_key) {
-            results.push((*ord, value.clone()));
-            // Apply limit if specified
-            if let Some(limit) = limit {
-                if results.len() >= limit {
-                    break;
-                }
-            }
-        }
-
-        Ok(results)
+        Ok(self.range(key, utils::hash(key), min, max, limit))
     }
 
     fn id(&self) -> TableId {

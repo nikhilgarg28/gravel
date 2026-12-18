@@ -111,6 +111,7 @@ async fn run(db: &DB, case: Case, q: &Query) -> Result<u128> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let quick = std::env::args().any(|s| s == "--quick" || s == "--test");
+    let linked = !std::env::args().any(|a| a == "--unlinked");
     let points = if quick { 2048 } else { 32768 };
     let samples = if quick { 64 } else { 2048 };
     let rows = points + points / 256 * ORDINALS;
@@ -120,7 +121,7 @@ async fn main() -> Result<()> {
     for runs in [1, 8] {
         let dir = tempfile::tempdir()?;
         let mut opts = DBOptions::new(dir.path().to_owned(), 4, u64::MAX, 16);
-        opts.link_runs = !std::env::args().any(|a| a == "--unlinked");
+        opts.link_runs = linked;
         let db = DB::open(opts.clone()).await?;
         build(&db, points, runs).await?;
         drop(db);
@@ -166,6 +167,8 @@ async fn main() -> Result<()> {
                     assert!(heap > 0);
                     match case {
                         Case::Newest | Case::Oldest | Case::Scan8 => assert!(m.reads >= n),
+                        Case::Miss if runs == 8 && linked => assert!(m.runs < n),
+                        Case::Miss if !linked => assert_eq!(m.runs, n * runs),
                         // Leave room for collisions, but catch reading every
                         // predecessor group or dropping the ordinal filter.
                         Case::ScanMiss if runs == 8 => assert!(m.reads <= n / 16),

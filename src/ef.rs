@@ -18,12 +18,13 @@
 use anyhow::Context;
 use std::io;
 use std::io::Cursor;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+#[cfg(test)]
+use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufWriter};
 
 const SUPER: usize = 512; // zeros per superblock
 const SUB: usize = 64; // zeros per subblock
 const SUBS_PER_SUPER: usize = SUPER / SUB; // 8
-const SMALL_BUCKET: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct EliasFanoU128 {
@@ -143,6 +144,7 @@ impl EliasFanoU128 {
     }
 
     /// Read an Elias-Fano structure from a BufReader.
+    #[cfg(test)]
     pub async fn read<R: AsyncReadExt + Unpin>(reader: &mut BufReader<R>) -> io::Result<Self> {
         // Read header
         let mut buf = [0u8; 8];
@@ -431,6 +433,7 @@ impl PackedBitmap {
         Ok(bytes_written)
     }
 
+    #[cfg(test)]
     async fn read<R: AsyncReadExt + Unpin>(reader: &mut BufReader<R>) -> io::Result<Self> {
         let mut buf = [0u8; 8];
 
@@ -512,6 +515,7 @@ impl Select0Block {
         Ok(bytes_written)
     }
 
+    #[cfg(test)]
     async fn read<R: AsyncReadExt + Unpin>(reader: &mut BufReader<R>) -> io::Result<Self> {
         let mut buf = [0u8; 8];
 
@@ -875,6 +879,7 @@ impl BitVecSelect0 {
         Ok(bytes_written)
     }
 
+    #[cfg(test)]
     async fn read<R: AsyncReadExt + Unpin>(reader: &mut BufReader<R>) -> io::Result<Self> {
         let mut buf = [0u8; 8];
 

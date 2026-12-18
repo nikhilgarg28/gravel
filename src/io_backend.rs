@@ -39,6 +39,9 @@ impl IoBackend {
             bail!("io_uring requires Linux and the io-uring feature");
         }
         tokio::runtime::Builder::new_current_thread()
+            // Bound helper threads independently of the number of clients.
+            // A full queue must never create one OS thread per point read.
+            .max_blocking_threads(4)
             .enable_all()
             .build()?
             .block_on(work)

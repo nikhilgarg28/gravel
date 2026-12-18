@@ -731,13 +731,16 @@ impl PartitionIndexFooter {
     }
 }
 
-#[async_trait]
-impl ROTable for DiskTable {
-    async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Value>> {
+impl DiskTable {
+    pub(crate) async fn lookup(
+        &self,
+        key: &Bytes,
+        key_hash: u64,
+        ordinal: u64,
+    ) -> GravelResult<Option<Value>> {
         // Compute partition and hash
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.runs += 1);
-        let key_hash = utils::hash(key);
         let partition = utils::partition_from_hash(key_hash, self.num_partitions);
 
         // Compute signature
@@ -772,9 +775,10 @@ impl ROTable for DiskTable {
         Ok(None)
     }
 
-    async fn scan(
+    pub(crate) async fn range(
         &self,
         key: &Bytes,
+        key_hash: u64,
         o_min: u64,
         o_max: u64,
         limit: Option<usize>,
@@ -784,7 +788,6 @@ impl ROTable for DiskTable {
         }
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.runs += 1);
-        let key_hash = utils::hash(key);
         let partition = utils::partition_from_hash(key_hash, self.num_partitions);
 
         // Compute signature range
@@ -829,7 +832,22 @@ impl ROTable for DiskTable {
 
         Ok(results)
     }
+}
 
+#[async_trait]
+impl ROTable for DiskTable {
+    async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Value>> {
+        self.lookup(key, utils::hash(key), ordinal).await
+    }
+    async fn scan(
+        &self,
+        key: &Bytes,
+        min: u64,
+        max: u64,
+        limit: Option<usize>,
+    ) -> GravelResult<Vec<(u64, Value)>> {
+        self.range(key, utils::hash(key), min, max, limit).await
+    }
     fn id(&self) -> TableId {
         self.id
     }

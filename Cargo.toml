@@ -45,3 +45,11 @@ harness = false
 [[bench]]
 name = "components"
 harness = false
+
+[[bench]]
+name = "working_set"
+harness = false
+
+[[bench]]
+name = "tiers"
+harness = false

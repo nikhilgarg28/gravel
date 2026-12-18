@@ -27,11 +27,14 @@ jobs:
       - name: Verify Linux disk backend and sharded recovery
         run: cargo test --locked --all-features --test shards -- --nocapture
       - name: Verify read benchmark fixtures and metrics
-        run: cargo bench --locked --features bench-metrics --bench reads -- --quick
+        run: |
+          cargo bench --locked --features bench-metrics --bench reads -- --quick
+          cargo bench --locked --features bench-metrics --bench reads -- --quick --unlinked
+          cargo bench --locked --bench shards -- --quick
       - name: Check the minimum supported Rust version
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update
-          cargo +1.89.0 check --locked --all-targets
+          cargo +1.89.0 check --locked --all-targets --all-features
       - name: Check generated manifest bindings
         run: |
           curl -fsSL 'https://github.com/google/flatbuffers/releases/download/v24.12.23/Linux.flatc.binary.g%2B%2B-13.zip' -o "$RUNNER_TEMP/flatc.zip"

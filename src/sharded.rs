@@ -63,13 +63,14 @@ type Reply<T> = oneshot::Sender<GravelResult<T>>;
 struct Point {
     slot: usize,
     index: usize,
+    hash: u64,
     key: Bytes,
     ordinal: u64,
 }
 type Matches = Vec<(usize, Option<Bytes>)>;
 enum Request {
     Many(Vec<Point>, Reply<Matches>),
-    Get(Bytes, u64, Reply<Option<Bytes>>),
+    Get(Bytes, u64, u64, Reply<Option<Bytes>>),
     Scan(Bytes, u64, u64, Option<usize>, Reply<Vec<(u64, Bytes)>>),
     Update(WriteBatch, Reply<()>),
     Maintain { compact: bool, reply: Reply<()> },
@@ -171,9 +172,13 @@ impl ShardedDB {
     }
 
     pub fn shard_for(&self, key: &[u8]) -> usize {
+        self.shard_for_hash(utils::hash(key))
+    }
+
+    fn shard_for_hash(&self, hash: u64) -> usize {
         // Mix again so choosing a shard doesn't fix the bits used for the
         // partition or the Bloom word within that shard.
-        let mixed = utils::hash(key).wrapping_mul(0x9e3779b97f4a7c15);
+        let mixed = hash.wrapping_mul(0x9e3779b97f4a7c15);
         ((mixed as u128 * self.shards as u128) >> 64) as usize
     }
 
@@ -192,8 +197,9 @@ impl ShardedDB {
     }
 
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
-        self.call(self.shard_for(key), |tx| {
-            Request::Get(key.clone(), ordinal, tx)
+        let hash = utils::hash(key);
+        self.call(self.shard_for_hash(hash), |tx| {
+            Request::Get(key.clone(), hash, ordinal, tx)
         })
         .await
     }
@@ -202,12 +208,16 @@ impl ShardedDB {
     /// Preserves input order and duplicates. Does not promise a shared snapshot.
     pub async fn get_many(&self, points: &[(Bytes, u64)]) -> GravelResult<Vec<Option<Bytes>>> {
         let n = self.workers.len();
-        let mut groups: Vec<Vec<Point>> = (0..n).map(|_| Vec::new()).collect();
+        let mut groups: Vec<Vec<Point>> = (0..n)
+            .map(|_| Vec::with_capacity(points.len() / n))
+            .collect();
         for (index, (key, ordinal)) in points.iter().enumerate() {
-            let shard = self.shard_for(key);
+            let hash = utils::hash(key);
+            let shard = self.shard_for_hash(hash);
             groups[shard % n].push(Point {
                 slot: shard / n,
                 index,
+                hash,
                 key: key.clone(),
                 ordinal: *ordinal,
             });
@@ -368,6 +378,7 @@ async fn serve(
             .with_context(|| format!("opening shard {shard}"))?;
         shards.push(db);
     }
+    let mut shards = Rc::new(shards);
     if ready.send(IoBackend::current()).is_err() {
         return Ok(());
     }
@@ -398,31 +409,41 @@ async fn serve(
                     }
                     Some(other) => other,
                 };
-                let permit = permits.clone().acquire_owned().await?;
-                if let Request::Many(points, tx) = op {
-                    let work: Vec<_> = points
-                        .into_iter()
-                        .map(|p| (shards[p.slot].clone(), p))
-                        .collect();
+                let slot = shard / options.workers;
+                if let Request::Get(key, hash, ordinal, tx) = op {
+                    let Some(db) = &shards[slot] else {
+                        let _ = tx.send(Ok(None));
+                        continue;
+                    };
+                    if let Some(value) = db.try_resident(&key, hash, ordinal) {
+                        let _ = tx.send(Ok(value));
+                        continue;
+                    }
+                    let permit = permits.clone().acquire_owned().await?;
+                    let db = db.clone();
                     drop(foreground.spawn(async move {
                         let _permit = permit;
-                        let _ = tx.send(read_many(work).await);
+                        let _ = tx.send(db.get_hashed(&key, hash, ordinal).await);
                     }));
                     continue;
                 }
-                let slot = &mut shards[shard / options.workers];
-                if slot.is_none() {
+                let permit = permits.clone().acquire_owned().await?;
+                if let Request::Many(points, tx) = op {
+                    let snapshot = shards.clone();
+                    drop(foreground.spawn(async move {
+                        let _permit = permit;
+                        let _ = tx.send(read_many(&snapshot, points).await);
+                    }));
+                    continue;
+                }
+                if shards[slot].is_none() {
                     match op {
-                        Request::Get(_, _, tx) => {
-                            let _ = tx.send(Ok(None));
-                            continue;
-                        }
                         Request::Scan(_, _, _, _, tx) => {
                             let _ = tx.send(Ok(vec![]));
                             continue;
                         }
                         Request::Update(_, _) => match open_shard(config(shard), true).await {
-                            Ok(db) => *slot = db,
+                            Ok(db) => Rc::make_mut(&mut shards)[slot] = db,
                             Err(err) => {
                                 if let Request::Update(_, tx) = op {
                                     let _ = tx.send(Err(err.into()));
@@ -430,23 +451,24 @@ async fn serve(
                                 continue;
                             }
                         },
-                        Request::Many(..) | Request::Maintain { .. } => unreachable!(),
+                        Request::Many(..) | Request::Get(..) | Request::Maintain { .. } => {
+                            unreachable!()
+                        }
                     }
                 }
-                let db = slot.as_ref().unwrap().clone();
+                let db = shards[slot].as_ref().unwrap().clone();
                 drop(foreground.spawn(async move {
                     let _permit = permit;
                     match op {
-                        Request::Get(k, o, tx) => {
-                            let _ = tx.send(db.get(&k, o).await);
-                        }
                         Request::Scan(k, min, max, limit, tx) => {
                             let _ = tx.send(db.scan(&k, min, max, limit).await);
                         }
                         Request::Update(b, tx) => {
                             let _ = tx.send(db.update(b).await);
                         }
-                        Request::Many(..) | Request::Maintain { .. } => unreachable!(),
+                        Request::Many(..) | Request::Get(..) | Request::Maintain { .. } => {
+                            unreachable!()
+                        }
                     }
                 }));
             }
@@ -454,11 +476,11 @@ async fn serve(
         .await
 }
 
-async fn read_many(work: Vec<(Option<Rc<DB>>, Point)>) -> GravelResult<Matches> {
+async fn read_many(shards: &[Option<Rc<DB>>], work: Vec<Point>) -> GravelResult<Matches> {
     let mut out = Vec::with_capacity(work.len());
-    for (db, p) in work {
-        let value = match db {
-            Some(db) => db.get(&p.key, p.ordinal).await?,
+    for p in work {
+        let value = match &shards[p.slot] {
+            Some(db) => db.get_hashed(&p.key, p.hash, p.ordinal).await?,
             None => None,
         };
         out.push((p.index, value));

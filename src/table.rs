@@ -91,6 +91,17 @@ impl Value {
         }
     }
 
+    /// Move the owned handle into the reply without a second refcount pair.
+    pub(crate) fn into_data(self) -> Option<Bytes> {
+        if self.is_expired() {
+            return None;
+        }
+        match self {
+            Self::Tombstone => None,
+            Self::Data { bytes, .. } => Some(bytes),
+        }
+    }
+
     /// Get the data bytes, returning None if tombstone or expired
     pub fn data(&self) -> Option<Bytes> {
         match self {

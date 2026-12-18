@@ -319,3 +319,73 @@ async fn invalid_record_rejects_entire_batch_without_poisoning_writer() {
     assert!(db.get(&"key".into(), 1).await.unwrap().is_none());
     assert_eq!(db.get(&"other".into(), 1).await.unwrap(), Some("ok".into()));
 }
+
+#[tokio::test]
+async fn linked_and_unlinked_reads_match_across_band_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    let key = Bytes::from("list");
+    for i in 0..19 {
+        let mut b = WriteBatch::new();
+        b.set(key.clone(), i, Bytes::from(vec![i as u8]), None);
+        if i > 0 && i % 3 == 0 {
+            b.delete(key.clone(), i - 1);
+        }
+        for j in 0..if i == 12 { 173 } else { 38 } {
+            b.set(format!("item-{i}-{j}").into(), u64::MAX, "row".into(), None);
+        }
+        db.update(b).await.unwrap();
+        db.flush().await.unwrap();
+        for j in 0..=i {
+            assert!(
+                db.get(&format!("item-{j}-17").into(), u64::MAX)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+    drop(db);
+    for linked in [true, false] {
+        opts.link_runs = linked;
+        let db = DB::open(opts.clone()).await.unwrap();
+        let expected: Vec<_> = (0..19)
+            .filter(|i| i % 3 != 2)
+            .map(|i| (i, Bytes::from(vec![i as u8])))
+            .collect();
+        assert_eq!(db.scan(&key, 0, u64::MAX, None).await.unwrap(), expected);
+        for i in 0..19 {
+            assert_eq!(
+                db.get(&key, i).await.unwrap(),
+                (i % 3 != 2).then(|| Bytes::from(vec![i as u8]))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_v2_without_a_filter_is_always_considered() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = DB::open(opts.clone()).await.unwrap();
+    db.update(batch("old", "value")).await.unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+    let path = dir.path().join("1.index.grvl");
+    let mut index = std::fs::read(&path).unwrap();
+    let footer = index.len() - 12 - 64;
+    let pos = u32::from_le_bytes(index[footer + 3..footer + 7].try_into().unwrap());
+    let len = u32::from_le_bytes(index[footer + 11..footer + 15].try_into().unwrap());
+    index[footer + 3..footer + 7].copy_from_slice(&(pos - len).to_le_bytes());
+    index[footer + 7..footer + 15].fill(0);
+    index.drain((pos - len) as usize..pos as usize);
+    index.truncate(index.len() - 4);
+    index.extend_from_slice(&crc32fast::hash(&index).to_le_bytes());
+    std::fs::write(path, index).unwrap();
+    let db = DB::open(opts).await.unwrap();
+    assert_eq!(
+        db.get(&"old".into(), 1).await.unwrap(),
+        Some("value".into())
+    );
+}

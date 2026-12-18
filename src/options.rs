@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 #[derive(Clone)]
 pub struct DBOptions {
+    /// Keep a cross-run key filter in RAM. Can change on reopen.
+    pub link_runs: bool,
     pub data_dir: PathBuf,
     /// Active and sealed memtables combined. Must be at least two.
     pub max_memtables: usize,
@@ -21,6 +23,7 @@ impl DBOptions {
         num_partitions: u64,
     ) -> Self {
         Self {
+            link_runs: true,
             data_dir,
             max_memtables,
             max_memtable_size,

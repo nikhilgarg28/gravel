@@ -247,3 +247,44 @@ async fn missing_initialized_shard_cannot_be_recreated_as_empty() {
     assert!(db.get(&key, 3).await.unwrap().is_some());
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn cached_slices_survive_rewrites_without_shadowing_newer_values() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = options(&dir);
+    opts.workers = 1;
+    opts.db.num_partitions = 1;
+    opts.decoded_cache_bytes = 1 << 20;
+    let db = ShardedDB::open(opts.clone()).await.unwrap();
+    let a = Bytes::from("first");
+    let b = (0..100)
+        .map(|i| Bytes::from(format!("key{i}")))
+        .find(|k| db.shard_for(k) != db.shard_for(&a))
+        .unwrap();
+    for key in [&a, &b] {
+        let mut batch = WriteBatch::new();
+        batch.set(key.clone(), 0, key.clone(), None);
+        batch.set(key.clone(), 1, Bytes::new(), None);
+        batch.set(key.clone(), 2, "expired".into(), Some(0));
+        db.update(batch).await.unwrap();
+    }
+    db.flush().await.unwrap();
+    let pinned = db.get(&a, 0).await.unwrap().unwrap();
+    let items = db.scan(&a, 0, 2, None).await.unwrap();
+    assert_eq!(items, vec![(0, a.clone()), (1, Bytes::new())]);
+    assert_eq!(pinned.as_ptr(), items[0].1.as_ptr());
+    assert_eq!(db.get(&b, 0).await.unwrap().unwrap(), b);
+    let mut batch = WriteBatch::new();
+    batch.delete(a.clone(), 0);
+    batch.set(a.clone(), 1, "new".into(), None);
+    db.update(batch).await.unwrap();
+    db.compact().await.unwrap();
+    assert_eq!(
+        db.get_many(&[(a.clone(), 0), (a.clone(), 1), (b.clone(), 0)])
+            .await
+            .unwrap(),
+        vec![None, Some("new".into()), Some(b)]
+    );
+    db.close().await.unwrap();
+    assert_eq!(pinned, a);
+}

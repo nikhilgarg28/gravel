@@ -185,7 +185,7 @@ async fn routed(w: usize, quick: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut opt = ShardOptions::new(DBOptions::new(dir.path().to_owned(), 4, 4 << 20, 4), w);
     opt.shards = 64;
-    let db = Arc::new(ShardedDB::open(opt).await?);
+    let db = Arc::new(ShardedDB::open(opt.clone()).await?);
     let n = if quick { 8192 } else { 65536 };
     phase(&db, w, "empty", false, 1, n).await?;
     let mut batches: Vec<_> = (0..64).map(|_| WriteBatch::new()).collect();
@@ -217,6 +217,25 @@ async fn routed(w: usize, quick: bool) -> Result<()> {
     phase(&db, w, "miss32", false, 32, n * 4).await?;
     phase(&db, w, "miss256", false, 256, n * 4).await?;
     phase(&db, w, "disk", true, 1, n / 2).await?;
+    Arc::into_inner(db).unwrap().close().await?;
+    opt.decoded_cache_bytes = 4 << 20;
+    let db = Arc::new(ShardedDB::open(opt).await?);
+    for (case, width) in [
+        ("cache", 1),
+        ("cache32", 32),
+        ("cache256", 256),
+        ("cache256_aligned", 256),
+    ] {
+        phase(
+            &db,
+            w,
+            case,
+            true,
+            width,
+            if width == 1 { n } else { n * 4 },
+        )
+        .await?;
+    }
     Arc::into_inner(db).unwrap().close().await?;
     Ok(())
 }

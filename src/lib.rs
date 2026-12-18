@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod block_cache;
 mod db;
 mod disk;
 mod ef;

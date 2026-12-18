@@ -14,6 +14,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use uuid::Uuid;
 
 pub struct DiskTable {
+    incarnation: u64,
     pub(crate) file_bytes: u64,
     pub(crate) filter: Vec<u64>,
     id: TableId,
@@ -155,6 +156,7 @@ impl DiskTable {
                     .sum::<usize>();
         });
         Ok(Self {
+            incarnation: crate::block_cache::incarnation(),
             file_bytes: data_len + index.len() as u64 + 12,
             filter,
             id,
@@ -223,7 +225,7 @@ impl DiskTable {
                     );
                     for group in &run.l1_groups[partition as usize] {
                         let rows = run
-                            .read_selected(group, move |key, ord| {
+                            .read_selected(group, 0, move |key, ord| {
                                 Some((
                                     partition,
                                     utils::hash(key),
@@ -232,7 +234,7 @@ impl DiskTable {
                                 ))
                             })
                             .await?;
-                        merged.extend(rows);
+                        merged.extend(rows.0);
                     }
                 }
                 merged.extend(current.map(|(k, v)| (k.clone(), v.clone())));
@@ -368,7 +370,7 @@ async fn write_data(
     }
 
     // Compress with zstd (level 3)
-    let compressed = zstd::encode_all(Cursor::new(&buffer), 3)?;
+    let compressed = zstd::bulk::compress(&buffer, 3)?;
 
     // Write compressed size (u32) then compressed data
     file.write_u32_le(u32::try_from(compressed.len())?).await?;
@@ -591,18 +593,27 @@ impl DiskTable {
         min: u64,
         max: u64,
     ) -> anyhow::Result<Vec<(u64, Value)>> {
+        let cache_key = (self.incarnation, group.l2_offset);
+        let (capacity, hit) = crate::block_cache::lookup(cache_key);
         let key = key.clone();
-        self.read_selected(group, move |k, o| {
-            (k == key.as_ref() && (min..=max).contains(&o)).then_some(o)
-        })
-        .await
+        let select =
+            move |k: &[u8], o| (k == key.as_ref() && (min..=max).contains(&o)).then_some(o);
+        if let Some(block) = hit {
+            return parse_rows(&block, Some(&block), group.num_entries as usize, select);
+        }
+        let (rows, block) = self.read_selected(group, capacity, select).await?;
+        if let Some(block) = block {
+            crate::block_cache::insert(cache_key, block);
+        }
+        Ok(rows)
     }
 
     async fn read_selected<T: Send + 'static>(
         &self,
         group: &Group,
+        capacity: usize,
         select: impl Fn(&[u8], u64) -> Option<T> + Send + 'static,
-    ) -> anyhow::Result<Vec<(T, Value)>> {
+    ) -> anyhow::Result<(Vec<(T, Value)>, Option<Bytes>)> {
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.reads += 1);
         let file = self.data_file.clone();
@@ -614,7 +625,7 @@ impl DiskTable {
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         if size != 0 && crate::IoBackend::current() == crate::IoBackend::IoUring {
             let frame = crate::io_backend::ring_read(&file, offset, size).await?;
-            return decode(&frame, count, select);
+            return decode(&frame, count, capacity, select);
         }
         tokio::task::spawn_blocking(move || {
             let size = if size == 0 {
@@ -627,21 +638,34 @@ impl DiskTable {
             } else {
                 size
             };
-            let mut frame = vec![0; size];
-            read_at(&file, &mut frame, offset)?;
-            decode(&frame, count, select)
+            FRAME.with(|cell| {
+                let mut frame = cell.borrow_mut();
+                if size > REUSE_LIMIT {
+                    let mut large = vec![0; size];
+                    read_at(&file, &mut large, offset)?;
+                    return decode(&large, count, capacity, select);
+                }
+                if frame.len() < size {
+                    frame.resize(size, 0);
+                }
+                read_at(&file, &mut frame[..size], offset)?;
+                decode(&frame[..size], count, capacity, select)
+            })
         })
         .await?
     }
 }
 
-// Validate every row but only allocate values for exact, in-range matches.
-// No returned slice keeps an entire decompressed group alive.
-fn decode<T>(
-    frame: &[u8],
-    count: usize,
-    select: impl Fn(&[u8], u64) -> Option<T>,
-) -> anyhow::Result<Vec<(T, Value)>> {
+// Per-thread scratch is never borrowed across an await. Oversized buffers
+// are transient, so one exceptional read cannot grow every helper forever.
+const REUSE_LIMIT: usize = 1 << 20;
+thread_local! {
+    static FRAME: std::cell::RefCell<Vec<u8>>=const {std::cell::RefCell::new(Vec::new())};
+    static DECODER:std::cell::RefCell<zstd::bulk::Decompressor<'static>>=std::cell::RefCell::default();
+    static OUTPUT: std::cell::RefCell<Vec<u8>>=const {std::cell::RefCell::new(Vec::new())};
+}
+
+fn unpack(frame: &[u8], buffer: &mut Vec<u8>) -> anyhow::Result<()> {
     let (header, compressed) = frame.split_at_checked(8).context("short group")?;
     ensure!(
         u32::from_le_bytes(header[..4].try_into()?) as usize == compressed.len(),
@@ -651,8 +675,53 @@ fn decode<T>(
         crc32fast::hash(compressed).to_le_bytes() == header[4..],
         "group checksum mismatch"
     );
-    let buffer = zstd::decode_all(compressed)?;
-    let mut data = buffer.as_slice();
+    buffer.clear();
+    match zstd::zstd_safe::get_frame_content_size(compressed) {
+        Ok(Some(n)) if n <= REUSE_LIMIT as u64 => {
+            buffer.try_reserve_exact(n as usize)?;
+            let len = DECODER.with(|d| d.borrow_mut().decompress_to_buffer(compressed, buffer))?;
+            ensure!(len as u64 == n, "decoded group length mismatch");
+        }
+        // Older v2 streaming frames may omit the uncompressed size. Do not
+        // preallocate from an untrusted or arbitrarily large frame header.
+        _ => *buffer = zstd::decode_all(compressed)?,
+    }
+    Ok(())
+}
+
+fn decode<T>(
+    frame: &[u8],
+    count: usize,
+    capacity: usize,
+    select: impl Fn(&[u8], u64) -> Option<T>,
+) -> anyhow::Result<(Vec<(T, Value)>, Option<Bytes>)> {
+    OUTPUT.with(|cell| {
+        let mut buffer = cell.borrow_mut();
+        unpack(frame, &mut buffer)?;
+        if capacity != 0 && buffer.len() <= capacity {
+            // Transfer the allocation to Bytes. Shrink the backing allocation
+            // to the charged payload length before retaining it.
+            let data = Bytes::from(std::mem::take(&mut *buffer).into_boxed_slice());
+            let rows = parse_rows(&data, Some(&data), count, select)?;
+            Ok((rows, Some(data)))
+        } else {
+            let rows = parse_rows(&buffer, None, count, select);
+            if buffer.capacity() > REUSE_LIMIT {
+                *buffer = Vec::new();
+            }
+            Ok((rows?, None))
+        }
+    })
+}
+
+// Validate every row. Cached results share the block, while a small
+// uncached lookup never pins an unrelated group after returning.
+fn parse_rows<T>(
+    mut data: &[u8],
+    backing: Option<&Bytes>,
+    count: usize,
+    select: impl Fn(&[u8], u64) -> Option<T>,
+) -> anyhow::Result<Vec<(T, Value)>> {
     let mut rows = Vec::new();
     for _ in 0..count {
         let key_len = u16::from_le_bytes(
@@ -675,7 +744,10 @@ fn decode<T>(
                 Value::Tombstone
             } else {
                 Value::Data {
-                    bytes: Bytes::copy_from_slice(bytes),
+                    bytes: backing.map_or_else(
+                        || Bytes::copy_from_slice(bytes),
+                        |block| block.slice_ref(bytes),
+                    ),
                     expiry: std::num::NonZeroU32::new(expiry),
                 }
             };
@@ -2618,6 +2690,29 @@ mod tests {
             let key = Bytes::from(format!("key{}", i));
             let result = disk_table.get(&key, 1).await.unwrap();
             assert!(result.is_some());
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    #[test]
+    fn streaming_and_sized_frames_decode_with_the_same_scratch() {
+        let mut scratch = Vec::new();
+        for len in [8192, 127, 1 << 16, 1] {
+            let raw = vec![42; len];
+            for encoded in [
+                zstd::encode_all(raw.as_slice(), 3).unwrap(),
+                zstd::bulk::compress(&raw, 3).unwrap(),
+            ] {
+                let mut frame = (encoded.len() as u32).to_le_bytes().to_vec();
+                frame.extend_from_slice(&crc32fast::hash(&encoded).to_le_bytes());
+                frame.extend_from_slice(&encoded);
+                super::unpack(&frame, &mut scratch).unwrap();
+                assert_eq!(scratch, raw);
+                frame[4] ^= 1;
+                assert!(super::unpack(&frame, &mut scratch).is_err());
+            }
         }
     }
 }

@@ -37,6 +37,8 @@ enum Case {
     Newest,
     Oldest,
     Miss,
+    #[cfg(feature = "bench-metrics")]
+    AbsentOrdinal,
     Scan8,
     ScanMiss,
 }
@@ -55,6 +57,8 @@ fn query(case: Case, sample: u64, points: u64, runs: u64) -> Query {
     let (id, start, count) = match case {
         Case::Newest => (first + runs - 1, 0, 1),
         Case::Oldest => (first, 0, 1),
+        #[cfg(feature = "bench-metrics")]
+        Case::AbsentOrdinal => (first, 1, 0),
         Case::Miss => (MISSING + r % points, 0, 0),
         Case::Scan8 => (list, start, 8),
         Case::ScanMiss => (MISSING + list, start, 0),
@@ -100,7 +104,7 @@ async fn run(db: &DB, case: Case, q: &Query) -> Result<u128> {
         }
         _ => {
             let start = Instant::now();
-            let hit = db.get(&q.key, 0).await?;
+            let hit = db.get(&q.key, q.start).await?;
             let ns = start.elapsed().as_nanos();
             assert_eq!(hit.as_ref(), q.expected.first().map(|v| &v.1));
             Ok(ns)
@@ -112,12 +116,23 @@ async fn run(db: &DB, case: Case, q: &Query) -> Result<u128> {
 async fn main() -> Result<()> {
     let quick = std::env::args().any(|s| s == "--quick" || s == "--test");
     let linked = !std::env::args().any(|a| a == "--unlinked");
+    let model = std::env::args().any(|s| s == "--index-model");
+    anyhow::ensure!(
+        !model || cfg!(feature = "bench-metrics"),
+        "--index-model requires --features bench-metrics"
+    );
     let points = if quick { 2048 } else { 32768 };
     let samples = if quick { 64 } else { 2048 };
     let rows = points + points / 256 * ORDINALS;
-    println!(
-        "runs,rows,case,samples,p50_ns,p95_ns,p99_ns,index_file_bytes,index_heap_bytes,probes,groups,reads"
-    );
+    if model {
+        println!(
+            "runs,rows,case,samples,index_heap_bytes,oldest_groups,oldest_probes,oldest_reads,oldest_exact_predecessors"
+        );
+    } else {
+        println!(
+            "runs,rows,case,samples,p50_ns,p95_ns,p99_ns,index_file_bytes,index_heap_bytes,probes,groups,reads"
+        );
+    }
     for runs in [1, 8] {
         let dir = tempfile::tempdir()?;
         let mut opts = DBOptions::new(dir.path().to_owned(), 4, u64::MAX, 16);
@@ -135,9 +150,45 @@ async fn main() -> Result<()> {
         }
         #[cfg(feature = "bench-metrics")]
         gravel::metrics::take();
+        #[cfg(feature = "bench-metrics")]
+        if model {
+            // Each fixture starts with a fresh manifest and publishes run 1 first.
+            gravel::metrics::track_index(1);
+        }
         let db = DB::open(opts).await?;
         #[cfg(feature = "bench-metrics")]
         let heap = gravel::metrics::take().index_bytes;
+        #[cfg(feature = "bench-metrics")]
+        if model {
+            let groups = gravel::metrics::take_index().groups;
+            assert!(groups > 0 && groups * 64 <= heap);
+            for case in [Case::Newest, Case::Oldest, Case::Miss, Case::AbsentOrdinal] {
+                let n = if matches!(case, Case::Miss) {
+                    samples * 16
+                } else {
+                    samples
+                };
+                for sample in 0..n {
+                    run(&db, case, &query(case, sample, points, runs)).await?;
+                }
+                let m = gravel::metrics::take_index();
+                assert!(m.predecessors <= m.probes);
+                if matches!(case, Case::Oldest | Case::AbsentOrdinal) {
+                    assert_eq!(m.predecessors, n);
+                }
+                if matches!(case, Case::Oldest) {
+                    assert!(m.reads >= n);
+                }
+                if runs > 1 && matches!(case, Case::Newest) {
+                    assert_eq!(m.probes, 0);
+                }
+                println!(
+                    "{runs},{rows},{case:?},{n},{heap},{groups},{},{},{}",
+                    m.probes, m.reads, m.predecessors
+                );
+            }
+            continue;
+        }
         for case in [
             Case::Newest,
             Case::Oldest,

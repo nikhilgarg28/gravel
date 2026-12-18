@@ -14,6 +14,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
         with:
           persist-credentials: false
       - name: Set up stable Rust
@@ -23,6 +24,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked
       - run: cargo test --locked --release
+      - name: Check the minimum supported Rust version
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          cargo +1.89.0 check --locked --all-targets
       - name: Check generated manifest bindings
         run: |
           curl -fsSL 'https://github.com/google/flatbuffers/releases/download/v24.12.23/Linux.flatc.binary.g%2B%2B-13.zip' -o "$RUNNER_TEMP/flatc.zip"

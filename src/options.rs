@@ -46,6 +46,26 @@ pub struct CacheLimits {
     pub max_bytes: u64,
 }
 
+/// Write policy for new immutable runs, including compaction outputs.
+/// Changing this on reopen does not rewrite existing files.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockOptions {
+    /// Maximum encoded bytes before compression. A larger row gets its
+    /// own block. Use usize::MAX for the original 28-row-only policy.
+    pub target_bytes: usize,
+    /// Zstandard compression level. Negative levels trade ratio for speed.
+    pub zstd_level: i32,
+}
+
+impl Default for BlockOptions {
+    fn default() -> Self {
+        Self {
+            target_bytes: 16 << 10,
+            zstd_level: 1,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DBOptions {
     /// Keep a cross-run key filter in RAM. Can change on reopen.
@@ -53,6 +73,7 @@ pub struct DBOptions {
     /// None retains all records. Some evicts whole runs, oldest first.
     pub cache_limits: Option<CacheLimits>,
     pub compaction: Compaction,
+    pub blocks: BlockOptions,
     pub index_residency: IndexResidency,
     pub data_dir: PathBuf,
     /// Active and sealed memtables combined. Must be at least two.
@@ -76,6 +97,7 @@ impl DBOptions {
             link_runs: true,
             cache_limits: None,
             compaction: Compaction::default(),
+            blocks: BlockOptions::default(),
             index_residency: IndexResidency::default(),
             data_dir,
             max_memtables,

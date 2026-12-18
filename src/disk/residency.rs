@@ -21,6 +21,9 @@ pub(super) struct Offsets {
     positions: Vec<u32>,
     end: u64,
     last_count: u8,
+    // Empty for dense partitions. Variable-sized groups need one count
+    // byte each in addition to their four-byte offsets.
+    counts: Vec<u8>,
 }
 
 pub(super) struct Page {
@@ -68,6 +71,7 @@ impl Index {
                 positions: Vec::new(),
                 end,
                 last_count: 0,
+                counts: Vec::new(),
             };
             match &index {
                 Self::Full(_) => groups.reserve_exact(count),
@@ -96,17 +100,13 @@ impl Index {
                         Self::Offsets(_) => {
                             if offsets.positions.is_empty() {
                                 offsets.last_count = group.num_entries;
-                            } else if group.num_entries != 28 {
-                                // Non-dense legacy runs need the original counts.
-                                drop(index);
-                                drop(offsets);
-                                return Self::read(
-                                    file,
-                                    footers,
-                                    data_len,
-                                    IndexResidency::Full,
-                                    level,
-                                );
+                            } else if group.num_entries != 28 && offsets.counts.is_empty() {
+                                offsets.counts = Vec::with_capacity(count);
+                                offsets.counts.resize(offsets.positions.len(), 28);
+                                offsets.counts[0] = offsets.last_count;
+                            }
+                            if !offsets.counts.is_empty() {
+                                offsets.counts.push(group.num_entries);
                             }
                             offsets.positions.push(group.l2_offset);
                         }
@@ -121,6 +121,7 @@ impl Index {
                 }
                 Self::Offsets(parts) => {
                     offsets.positions.reverse();
+                    offsets.counts.reverse();
                     parts.push(offsets);
                 }
                 Self::Paged { parts, .. } => {
@@ -144,14 +145,19 @@ impl Index {
         let Self::Full(parts) = self else { return None };
         let mut result = Vec::with_capacity(parts.len());
         for groups in parts.iter().rev() {
-            if let Some((_, interior)) = groups.split_last() {
-                if interior.iter().any(|g| g.num_entries != 28) {
-                    return None;
-                }
-            }
+            let counts = if groups
+                .iter()
+                .take(groups.len().saturating_sub(1))
+                .any(|g| g.num_entries != 28)
+            {
+                groups.iter().map(|g| g.num_entries).collect()
+            } else {
+                Vec::new()
+            };
             result.push(Offsets {
                 positions: groups.iter().map(|g| g.l2_offset).collect(),
                 end,
+                counts,
                 last_count: groups.last().map_or(0, |g| g.num_entries),
             });
             if let Some(first) = groups.first() {
@@ -183,7 +189,7 @@ impl Index {
                 parts.capacity() * size_of::<Offsets>()
                     + parts
                         .iter()
-                        .map(|p| p.positions.capacity() * size_of::<u32>())
+                        .map(|p| p.positions.capacity() * size_of::<u32>() + p.counts.capacity())
                         .sum::<usize>()
             }
             Self::Paged { parts, .. } => bytes(parts),
@@ -205,7 +211,9 @@ impl Index {
                 (
                     Group {
                         l2_offset: offsets.positions[i],
-                        num_entries: if next.is_some() {
+                        num_entries: if !offsets.counts.is_empty() {
+                            offsets.counts[i]
+                        } else if next.is_some() {
                             28
                         } else {
                             offsets.last_count

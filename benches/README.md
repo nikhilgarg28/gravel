@@ -7,8 +7,12 @@ cargo bench --locked --bench reads > timing.csv
 cargo bench --locked --bench reads --features bench-metrics > counts.csv
 ```
 
-Add `-- --quick` to smoke-test the fixture. CI checks results without
-enforcing a latency threshold. Build output goes to stderr.
+Add `-- --quick` to smoke-test the fixture. CI checks results and
+logical work without enforcing a latency threshold. The quick fixture
+allows up to four compressed group reads for 64 absent-key scans across
+eight runs. Build output goes to stderr.
+
+See the [v2 results](results.md) for measurements and comparison commits.
 
 The harness writes a deterministic set of 32-byte keys, then flushes and
 reopens it. The same 40,960 records are distributed across one or eight

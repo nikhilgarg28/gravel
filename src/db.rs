@@ -15,12 +15,24 @@ use tokio::sync::{Mutex, RwLock};
 /// A single owner per directory. Share a DB with Arc across callers.
 pub struct DB(Arc<Inner>);
 
+pub(crate) struct DirectoryLock(std::fs::File);
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        // On Unix a concurrent fork can briefly hold another copy of the
+        // open file description until exec. Closing just our descriptor
+        // would then leave the lock held after the last owner returned.
+        // Closing the file still provides a fallback if unlock fails.
+        let _ = self.0.unlock();
+    }
+}
+
 struct Inner {
     writer: Mutex<Writer>,
     // Serialize builds in seal order without holding the writer lock during compression.
     builder: Mutex<()>,
     view: RwLock<View>,
-    _lock: std::fs::File,
+    _lock: DirectoryLock,
 }
 
 struct Writer {
@@ -72,7 +84,7 @@ impl DB {
         Ok(())
     }
 
-    pub(crate) async fn lock_directory(dir: &std::path::Path) -> Result<std::fs::File> {
+    pub(crate) async fn lock_directory(dir: &std::path::Path) -> Result<DirectoryLock> {
         fs::create_dir_all(dir).await?;
         let lock = std::fs::File::options()
             .read(true)
@@ -82,7 +94,7 @@ impl DB {
             .open(dir.join("LOCK"))?;
         lock.try_lock()
             .context("database directory already in use")?;
-        Ok(lock)
+        Ok(DirectoryLock(lock))
     }
 
     /// Open a new or existing database. Partition count is fixed at creation.
@@ -532,5 +544,25 @@ impl Table for DB {
         })
         .await
         .map_err(anyhow::Error::from)?
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn directory_handoff_with_a_duplicated_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = DB::lock_directory(dir.path()).await.unwrap();
+        // Model a descriptor copied during a concurrent process launch.
+        let duplicate = owner.0.try_clone().unwrap();
+        assert!(DB::lock_directory(dir.path()).await.is_err());
+        drop(owner);
+        let next = DB::lock_directory(dir.path()).await.unwrap();
+        drop(duplicate);
+        assert!(DB::lock_directory(dir.path()).await.is_err());
+        drop(next);
+        DB::lock_directory(dir.path()).await.unwrap();
     }
 }

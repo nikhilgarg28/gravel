@@ -228,3 +228,22 @@ async fn sharded_process_exit_replays_wals_with_different_worker_count() {
     }
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn missing_initialized_shard_cannot_be_recreated_as_empty() {
+    let dir = TempDir::new().unwrap();
+    let opts = options(&dir);
+    let db = ShardedDB::open(opts.clone()).await.unwrap();
+    let key = Bytes::from("important");
+    let path = dir.path().join(format!("shard-{:05}", db.shard_for(&key)));
+    db.update(put(key.clone(), 3)).await.unwrap();
+    db.close().await.unwrap();
+    let moved = dir.path().join("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    assert!(ShardedDB::open(opts.clone()).await.is_err());
+    assert!(!path.exists());
+    std::fs::rename(moved, path).unwrap();
+    let db = ShardedDB::open(opts).await.unwrap();
+    assert!(db.get(&key, 3).await.unwrap().is_some());
+    db.close().await.unwrap();
+}

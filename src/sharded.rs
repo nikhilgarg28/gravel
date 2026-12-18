@@ -312,6 +312,33 @@ impl Table for ShardedDB {
     }
 }
 
+// The marker lives outside the shard. Losing an entire populated directory
+// must not turn every read from it into an ordinary cache miss.
+async fn open_shard(opts: DBOptions, create: bool) -> Result<Option<Rc<DB>>> {
+    let marker = opts.data_dir.with_extension("present");
+    let known = fs::try_exists(&marker).await?;
+    if known {
+        ensure!(
+            fs::try_exists(opts.data_dir.join("manifest")).await?,
+            "missing initialized shard {}",
+            opts.data_dir.display()
+        );
+    } else if !create && !fs::try_exists(&opts.data_dir).await? {
+        return Ok(None);
+    }
+    let db = Rc::new(DB::open(opts).await?);
+    if !known {
+        // Commit the shard directory and marker before its first WAL append.
+        fs::File::create_new(&marker).await?.sync_all().await?;
+        #[cfg(unix)]
+        fs::File::open(marker.parent().unwrap())
+            .await?
+            .sync_all()
+            .await?;
+    }
+    Ok(Some(db))
+}
+
 async fn serve(
     id: usize,
     options: ShardOptions,
@@ -336,15 +363,9 @@ async fn serve(
     for shard in (id..options.shards).step_by(options.workers) {
         let opts = config(shard);
         // Recover existing shards eagerly. A miss on an unused shard needs no files.
-        let db = if fs::try_exists(&opts.data_dir).await? {
-            Some(Rc::new(
-                DB::open(opts)
-                    .await
-                    .with_context(|| format!("opening shard {shard}"))?,
-            ))
-        } else {
-            None
-        };
+        let db = open_shard(opts, false)
+            .await
+            .with_context(|| format!("opening shard {shard}"))?;
         shards.push(db);
     }
     if ready.send(IoBackend::current()).is_err() {
@@ -400,8 +421,8 @@ async fn serve(
                             let _ = tx.send(Ok(vec![]));
                             continue;
                         }
-                        Request::Update(_, _) => match DB::open(config(shard)).await {
-                            Ok(db) => *slot = Some(Rc::new(db)),
+                        Request::Update(_, _) => match open_shard(config(shard), true).await {
+                            Ok(db) => *slot = db,
                             Err(err) => {
                                 if let Request::Update(_, tx) = op {
                                     let _ = tx.send(Err(err.into()));

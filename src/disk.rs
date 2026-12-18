@@ -68,31 +68,57 @@ impl DiskTable {
         dir: PathBuf,
         policy: crate::IndexResidency,
     ) -> anyhow::Result<Self> {
-        let index_path = dir.join(format!("{}.index.grvl", id.as_u64()));
-        let data_path = dir.join(format!("{}.data.grvl", id.as_u64()));
+        let table =
+            tokio::task::spawn_blocking(move || Self::read_index(id, dir, policy)).await??;
+        #[cfg(feature = "bench-metrics")]
+        {
+            crate::metrics::observe(id, |m| {
+                m.groups += table.l0_efs.iter().map(EF::len).sum::<usize>();
+            });
+            crate::metrics::record(|m| {
+                m.index_bytes += table.l0_efs.capacity() * size_of::<EF>()
+                    + table.l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
+                    + table.l1_groups.heap_bytes();
+            });
+        }
+        Ok(table)
+    }
 
-        use tokio::io::AsyncReadExt;
-        let mut index_file = File::open(&index_path).await?;
-        let mut index = Vec::new();
-        index_file.read_to_end(&mut index).await?;
-        ensure!(index.len() >= 64 + 12, "short index file");
-        let (body, checksum) = index.split_at(index.len() - 4);
+    fn read_index(
+        id: TableId,
+        dir: PathBuf,
+        policy: crate::IndexResidency,
+    ) -> anyhow::Result<Self> {
+        let index_file = std::fs::File::open(dir.join(format!("{}.index.grvl", id.as_u64())))?;
+        let index_len = index_file.metadata()?.len();
+        let mut tail = [0; 64 + 12];
+        ensure!(index_len >= tail.len() as u64, "short index file");
+        let footer_start = index_len - tail.len() as u64;
+        read_at(&index_file, &mut tail, footer_start)?;
+        // Validate before trusting any sizes. All subsequent reads are from
+        // this same immutable file, including after an atomic replacement.
+        let mut buffer = vec![0; 64 * 1024];
+        let mut hasher = crc32fast::Hasher::new();
+        let mut pos = 0;
+        while pos < index_len - 4 {
+            let len = (index_len - 4 - pos).min(buffer.len() as u64) as usize;
+            read_at(&index_file, &mut buffer[..len], pos)?;
+            hasher.update(&buffer[..len]);
+            pos += len as u64;
+        }
         ensure!(
-            crc32fast::hash(body).to_le_bytes() == checksum,
+            hasher.finalize().to_le_bytes() == tail[72..],
             "index checksum mismatch"
         );
-        let (index, size) = body.split_at(body.len() - 8);
-        let data_len = u64::from_le_bytes(size.try_into()?);
-        let data_file = Arc::new(File::open(data_path).await?.into_std().await);
+        let data_len = u64::from_le_bytes(tail[64..72].try_into()?);
+        let data_file = Arc::new(std::fs::File::open(
+            dir.join(format!("{}.data.grvl", id.as_u64())),
+        )?);
         ensure!(
             data_file.metadata()?.len() == data_len,
             "data file length mismatch"
         );
-
-        // Read footer from end of index file (last 64 bytes)
-        let footer_slice = &index[index.len() - 64..];
-        let mut footer_reader = Cursor::new(footer_slice);
-        let footer = Footer::read_sync(&mut footer_reader)?;
+        let footer = Footer::read_sync(&mut Cursor::new(&tail[..64]))?;
 
         // Read partition positions array
         ensure!(
@@ -101,7 +127,7 @@ impl DiskTable {
         );
         let pos_offset = footer.partition_pos_offset as usize;
         ensure!(
-            pos_offset + 4 + 12 * footer.num_partitions as usize == index.len() - 64,
+            pos_offset as u64 + 4 + 12 * u64::from(footer.num_partitions) == footer_start,
             "bad partition offsets"
         );
         // V2 readers use explicit offsets, so a checksummed filter before
@@ -126,11 +152,21 @@ impl DiskTable {
         } else {
             (0, u64::MAX)
         };
-        let filter = index[pos_offset - filter_len..pos_offset]
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-            .collect();
-        let mut partition_index_footer_reader = Cursor::new(&index[pos_offset..]);
+        let mut filter = Vec::with_capacity(filter_len / 8);
+        let mut pos = pos_offset - filter_len;
+        while pos < pos_offset {
+            let len = (pos_offset - pos).min(buffer.len());
+            read_at(&index_file, &mut buffer[..len], pos as u64)?;
+            filter.extend(
+                buffer[..len]
+                    .chunks_exact(8)
+                    .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+            );
+            pos += len;
+        }
+        buffer.resize(4 + 12 * footer.num_partitions as usize, 0);
+        read_at(&index_file, &mut buffer, pos_offset as u64)?;
+        let mut partition_index_footer_reader = Cursor::new(&buffer[..]);
         let mut count_buf = [0u8; 4];
         std::io::Read::read_exact(&mut partition_index_footer_reader, &mut count_buf)?;
         let count = u32::from_le_bytes(count_buf) as usize;
@@ -146,57 +182,35 @@ impl DiskTable {
         }
         let num_partitions = footer.num_partitions as u64;
         let mut l0_efs = Vec::with_capacity(num_partitions as usize);
-        let mut l1_groups = Vec::with_capacity(num_partitions as usize);
-
-        // Read each partition's L1 groups and L0 EF from index file
-        for footer in &partition_index_footers {
-            let part_start = footer.offset as usize;
+        // Only the current partition's encoded Elias–Fano directory is
+        // needed in addition to the final heap representation.
+        for part in &partition_index_footers {
+            let ef_start = u64::from(part.offset) + u64::from(part.num_groups) * 64;
             ensure!(
-                part_start + footer.num_groups as usize * 64 + footer.num_ef_bytes as usize
-                    <= pos_offset - filter_len,
+                ef_start + u64::from(part.num_ef_bytes) <= (pos_offset - filter_len) as u64,
                 "bad index range"
             );
-            let mut groups = Vec::with_capacity(footer.num_groups as usize);
-            for i in 0..footer.num_groups {
-                let start = part_start + i as usize * 64;
-                let end = start + 64;
-                let group_slice = &index[start..end];
-                let mut group_reader = Cursor::new(group_slice);
-                let group = Group::read_sync(&mut group_reader)?;
-                ensure!((1..=28).contains(&group.num_entries), "invalid group size");
-                groups.push(group);
-            }
-            let ef = if footer.num_ef_bytes > 0 {
-                let ef_start = part_start + footer.num_groups as usize * 64;
-                let ef_slice = &index[ef_start..ef_start + footer.num_ef_bytes as usize];
-                let mut ef_reader = Cursor::new(ef_slice);
-                EF::read_from_slice(&mut ef_reader)?
+            let ef = if part.num_ef_bytes > 0 {
+                buffer.resize(part.num_ef_bytes as usize, 0);
+                read_at(&index_file, &mut buffer, ef_start)?;
+                EF::read_from_slice(&mut Cursor::new(&buffer))?
             } else {
                 EF::build(&[])
             };
-
-            ensure!(ef.len() == groups.len(), "inconsistent group index");
+            ensure!(
+                ef.len() == part.num_groups as usize,
+                "inconsistent group index"
+            );
             l0_efs.push(ef);
-            l1_groups.push(groups);
         }
-        // Consecutive blocks are contiguous, including across partitions.
-        // Use three spare in-memory bytes for a one-read fast path. The
-        // original v2 representation stays unchanged on disk.
-        let mut end = data_len;
-        for group in l1_groups.iter_mut().flatten().rev() {
-            group.frame_bytes = residency::frame_size(group.l2_offset, end)?;
-            end = group.l2_offset.into();
-        }
-        ensure!(end == 0, "invalid first block offset");
-        #[cfg(feature = "bench-metrics")]
-        crate::metrics::observe(id, |m| {
-            m.groups += l1_groups.iter().map(Vec::len).sum::<usize>();
-        });
-        let rows = l1_groups
-            .iter()
-            .flatten()
-            .map(|g| u64::from(g.num_entries))
-            .sum::<u64>();
+        drop(buffer);
+        let (l1_groups, rows) = Index::read(
+            Arc::new(index_file),
+            &partition_index_footers,
+            data_len,
+            policy,
+            level,
+        )?;
         let key_count = if &footer._padding[21..25] == b"KEY1" {
             let keys = u64::from_le_bytes(footer._padding[25..33].try_into()?);
             ensure!(keys <= rows, "invalid key count");
@@ -207,26 +221,11 @@ impl DiskTable {
         } else {
             rows
         };
-        let l1_groups = Index::build(
-            l1_groups,
-            &partition_index_footers,
-            index,
-            index_file.into_std().await,
-            data_len,
-            policy,
-            level,
-        )?;
-        #[cfg(feature = "bench-metrics")]
-        crate::metrics::record(|m| {
-            m.index_bytes += l0_efs.capacity() * size_of::<EF>()
-                + l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
-                + l1_groups.heap_bytes();
-        });
         Ok(Self {
             incarnation: crate::block_cache::incarnation(),
             level,
             row_bytes,
-            file_bytes: data_len + index.len() as u64 + 12,
+            file_bytes: data_len + index_len,
             filter,
             key_count,
             id,
@@ -285,7 +284,10 @@ impl DiskTable {
 
         // Open index file for L1/L0 writes
         let index_file = tokio::fs::File::create(&temp_index_path).await?;
-        let mut index_writer = BufWriter::new(index_file);
+        let mut index_writer = BufWriter::new(CheckedIndex {
+            file: index_file,
+            crc: crc32fast::Hasher::new(),
+        });
 
         let num_partitions = memtable.num_partitions;
         let mut partition_footers = Vec::with_capacity(num_partitions as usize);
@@ -410,10 +412,10 @@ impl DiskTable {
         // without having to read the whole data file.
         index_writer.write_u64_le(data_offset as u64).await?;
         index_writer.flush().await?;
-        let crc = crc32fast::hash(&tokio::fs::read(&temp_index_path).await?);
+        let crc = index_writer.get_ref().crc.clone().finalize();
         index_writer.write_u32_le(crc).await?;
         index_writer.flush().await?;
-        index_writer.get_ref().sync_all().await?;
+        index_writer.get_ref().file.sync_all().await?;
         drop(data_writer);
         drop(index_writer);
 
@@ -422,6 +424,39 @@ impl DiskTable {
         tokio::fs::rename(&temp_index_path, &final_index_path).await?;
 
         Ok(())
+    }
+}
+
+/// Hash the exact prefix accepted by each buffered write. Finalize after
+/// flushing the size trailer and before appending the checksum itself.
+struct CheckedIndex {
+    file: File,
+    crc: crc32fast::Hasher,
+}
+
+impl tokio::io::AsyncWrite for CheckedIndex {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let n = std::task::ready!(std::pin::Pin::new(&mut self.file).poll_write(cx, buf))?;
+        self.crc.update(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_shutdown(cx)
     }
 }
 
@@ -546,7 +581,7 @@ impl Group {
     }
 
     /// Write takes a writer
-    async fn write(&self, writer: &mut BufWriter<File>) -> anyhow::Result<u64> {
+    async fn write(&self, writer: &mut BufWriter<CheckedIndex>) -> anyhow::Result<u64> {
         writer.write_all(&[0; 3]).await?;
         writer
             .write_all(self.l2_offset.to_le_bytes().as_slice())
@@ -580,7 +615,7 @@ impl Group {
 }
 
 async fn write_partition_footers(
-    writer: &mut BufWriter<File>,
+    writer: &mut BufWriter<CheckedIndex>,
     footers: &[PartitionIndexFooter],
 ) -> anyhow::Result<u64> {
     // Write count as u32
@@ -596,7 +631,7 @@ async fn write_partition_footers(
 }
 
 async fn write_footer(
-    writer: &mut BufWriter<File>,
+    writer: &mut BufWriter<CheckedIndex>,
     offset: u32,
     num_partitions: u64,
     filter_len: u32,
@@ -636,7 +671,7 @@ struct Footer {
 }
 
 impl Footer {
-    async fn write(&self, writer: &mut BufWriter<File>) -> anyhow::Result<u64> {
+    async fn write(&self, writer: &mut BufWriter<CheckedIndex>) -> anyhow::Result<u64> {
         writer
             .write_all(&self.version.to_le_bytes().as_slice())
             .await?;
@@ -928,7 +963,7 @@ struct PartitionIndexFooter {
     num_ef_bytes: u32,
 }
 impl PartitionIndexFooter {
-    async fn write(&self, writer: &mut BufWriter<File>) -> anyhow::Result<u64> {
+    async fn write(&self, writer: &mut BufWriter<CheckedIndex>) -> anyhow::Result<u64> {
         writer
             .write_all(&self.offset.to_le_bytes().as_slice())
             .await?;

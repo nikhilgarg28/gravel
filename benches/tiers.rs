@@ -1,5 +1,7 @@
 //! Follow two promotions of eight runs with a 1 MiB WAL target. Explicit
 //! flush barriers attribute the full cost of a cascade to its triggering run.
+//! --large drives the same cascade with 8 MiB WAL targets, just below
+//! the default 512 MiB decoded merge ceiling at the final promotion.
 use anyhow::Result;
 use bytes::Bytes;
 use gravel::{DB, DBOptions, IndexResidency, ResidentIndex, Table, WriteBatch};
@@ -17,9 +19,14 @@ fn data(i: u64) -> Bytes {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let quick = std::env::args().any(|s| s == "--quick" || s == "--test");
-    let n = if quick { 28 } else { 3584 };
+    let scale = if std::env::args().any(|s| s == "--large") {
+        8
+    } else {
+        1
+    };
+    let n = if quick { 28 } else { 3584 * scale };
     let dir = tempfile::tempdir()?;
-    let mut opts = DBOptions::new(dir.path().into(), 4, 1 << 20, 16);
+    let mut opts = DBOptions::new(dir.path().into(), 4, scale << 20, 16);
     opts.index_residency = IndexResidency::Offsets { min_level: 2 };
     let db = DB::open(opts.clone()).await?;
     println!("flush,rows,level0,level1,level2,published_bytes,group_bytes,update_and_flush_ns");

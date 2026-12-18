@@ -5,12 +5,12 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 lookup, or scan a range of ordinals within one key.
 
 Immutable tables group records by key hash, key and ordinal. A compact
-Elias–Fano index locates groups. Fingerprints filter candidates before
-Gravel reads a compressed group and checks the full key and ordinal.
-Each 64-byte index group holds up to 28 fingerprints. Scans check the
-high byte of each fingerprint first. For ranges of up to 16 ordinals they
-also check the full fingerprints before reading data. The comparisons use SSE2 on x86-64
-and a scalar loop elsewhere.
+Elias–Fano index locates groups. By default Gravel keeps each group's
+four-byte data offset, reads the candidate compressed block and verifies
+the full key and ordinal. Full and paged indexes can also reject candidates
+using 28 fingerprints per 64-byte group. In those modes scans check the
+high byte first, then the full fingerprints for ranges of up to 16
+ordinals. Comparisons use SSE2 on x86-64 and a scalar loop elsewhere.
 
 ## Embedded disk cache
 
@@ -128,8 +128,8 @@ options.index_residency = IndexResidency::Paged { min_level: 2 };
   is no automatic output splitting.
 - Background builds prioritize a pending flush between promotions.
   Readers pin the old run list while the replacement is built. The merge
-  streams sorted groups, keeping one input group per file plus the output
-  batch, index construction buffers and hashes for the output filter.
+  keeps one decoded group per input (up to 28 rows each), the next row,
+  an output group and codec buffers. Large values can make groups large.
   Tombstones and expired rows must still hide any data in older runs.
   The oldest prefix can safely discard those markers.
 - Opening a shard finishes pending builds and eligible cascades before
@@ -144,6 +144,21 @@ options.index_residency = IndexResidency::Paged { min_level: 2 };
 - `cache_limits` takes precedence. FIFO eviction never promotes runs and
   rejects explicit compaction on initialized shards. A merge would change
   which live keys retire together.
+
+### Memory during a merge
+
+Gravel writes each output group immediately. It keeps one 128-bit
+signature per group in the current partition to build its Elias–Fano
+directory. Scratch capacity follows the largest partition. The output
+Bloom filter is sized from input key counts, populated as rows pass and
+folded in place when many keys disappear. Earlier v2 runs supply an upper
+bound from filter size or row count. No list of output hashes is kept.
+
+Relinking reuses untouched bands and streams surviving filter words
+directly into rebuilt bands. It reads no values. Allow for simultaneous
+old and new indexes and filter arrays, including resized bands and
+snapshots held by readers. Concurrent shard builds add their own working
+sets. The input byte ceiling limits automatic merge work. Peak RAM depends on the sizes above.
 
 ## Index residency
 
@@ -163,9 +178,10 @@ key passes the Bloom filter even when an ordinal is absent. Paged mode can
 reject such probes before decompression. Pages use positional I/O or the
 selected Linux ring and may be served by the OS cache. A scan or merge
 reuses the current page. Each paged run retains one extra file descriptor.
-Index offsets in v2 are not necessarily page aligned. Open still reads and
-validates the whole index before dropping cold groups, so peak startup
-memory exceeds the retained heap.
+Index offsets in v2 are not necessarily page aligned. Open verifies the
+whole file in 64 KiB chunks before decoding the immutable index. It reads
+group pages directly into the chosen representation with 4 KiB of scratch,
+plus the partition directory and one encoded Elias–Fano partition.
 
 Inspect `db.run_stats().await` or `sharded.run_stats(shard).await?` for
 the oldest-to-newest level sequence, file and row sizes, actual residency

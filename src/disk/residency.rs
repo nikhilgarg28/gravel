@@ -38,67 +38,104 @@ pub(super) struct Scratch {
 }
 
 impl Index {
-    pub fn build(
-        groups: Vec<Vec<Group>>,
+    /// Walk pages backwards so the next block boundary is known even at
+    /// a partition edge. Decode directly into the requested representation.
+    pub fn read(
+        file: Arc<std::fs::File>,
         footers: &[PartitionIndexFooter],
-        bytes: &[u8],
-        file: std::fs::File,
         data_len: u64,
         policy: IndexResidency,
         level: u8,
-    ) -> anyhow::Result<Self> {
-        match policy {
+    ) -> anyhow::Result<(Self, u64)> {
+        let mut index = match policy {
             IndexResidency::Offsets { min_level } if level >= min_level => {
-                let mut parts = Vec::with_capacity(groups.len());
-                let mut end = data_len;
-                for part in groups.iter().rev() {
-                    // The v2 writer packs groups densely except the tail.
-                    // For a non-dense legacy partition use the full index.
-                    if part
-                        .iter()
-                        .take(part.len().saturating_sub(1))
-                        .any(|g| g.num_entries != 28)
-                    {
-                        return Ok(Self::Full(groups));
-                    }
-                    parts.push(Offsets {
-                        positions: part.iter().map(|g| g.l2_offset).collect(),
+                Self::Offsets(Vec::with_capacity(footers.len()))
+            }
+            IndexResidency::Paged { min_level } if level >= min_level => Self::Paged {
+                file: file.clone(),
+                parts: Vec::with_capacity(footers.len()),
+            },
+            _ => Self::Full(Vec::with_capacity(footers.len())),
+        };
+        let mut end = data_len;
+        let mut rows = 0;
+        let mut buffer = [0; PAGE_GROUPS * GROUP_BYTES];
+        for footer in footers.iter().rev() {
+            let count = footer.num_groups as usize;
+            let mut groups = Vec::new();
+            let mut pages = Vec::new();
+            let mut offsets = Offsets {
+                positions: Vec::new(),
+                end,
+                last_count: 0,
+            };
+            match &index {
+                Self::Full(_) => groups.reserve_exact(count),
+                Self::Offsets(_) => offsets.positions.reserve_exact(count),
+                Self::Paged { .. } => pages.reserve_exact(count.div_ceil(PAGE_GROUPS)),
+            }
+            for first in (0..count).step_by(PAGE_GROUPS).rev() {
+                let position = u64::from(footer.offset) + (first * GROUP_BYTES) as u64;
+                let raw = &mut buffer[..(count - first).min(PAGE_GROUPS) * GROUP_BYTES];
+                read_at(&file, raw, position)?;
+                if matches!(index, Self::Paged { .. }) {
+                    pages.push(Page {
+                        position: position.try_into()?,
+                        crc: crc32fast::hash(raw),
                         end,
-                        last_count: part.last().map_or(0, |g| g.num_entries),
                     });
-                    if let Some(first) = part.first() {
-                        end = first.l2_offset.into();
+                }
+                for bytes in raw.chunks_exact(GROUP_BYTES).rev() {
+                    let mut group = Group::read_sync(&mut Cursor::new(bytes))?;
+                    ensure!((1..=28).contains(&group.num_entries), "invalid group size");
+                    rows += u64::from(group.num_entries);
+                    group.frame_bytes = frame_size(group.l2_offset, end)?;
+                    end = group.l2_offset.into();
+                    match &index {
+                        Self::Full(_) => groups.push(group),
+                        Self::Offsets(_) => {
+                            if offsets.positions.is_empty() {
+                                offsets.last_count = group.num_entries;
+                            } else if group.num_entries != 28 {
+                                // Non-dense legacy runs need the original counts.
+                                drop(index);
+                                drop(offsets);
+                                return Self::read(
+                                    file,
+                                    footers,
+                                    data_len,
+                                    IndexResidency::Full,
+                                    level,
+                                );
+                            }
+                            offsets.positions.push(group.l2_offset);
+                        }
+                        Self::Paged { .. } => {}
                     }
                 }
-                parts.reverse();
-                Ok(Self::Offsets(parts))
             }
-            IndexResidency::Paged { min_level } if level >= min_level => {
-                let mut parts = Vec::with_capacity(groups.len());
-                let mut end = data_len;
-                for (part, footer) in groups.iter().zip(footers).rev() {
-                    let mut pages = Vec::with_capacity(part.len().div_ceil(PAGE_GROUPS));
-                    for (i, chunk) in part.chunks(PAGE_GROUPS).enumerate().rev() {
-                        let offset = footer.offset as usize + i * PAGE_GROUPS * GROUP_BYTES;
-                        let raw = &bytes[offset..offset + chunk.len() * GROUP_BYTES];
-                        pages.push(Page {
-                            position: offset.try_into()?,
-                            crc: crc32fast::hash(raw),
-                            end,
-                        });
-                        end = chunk[0].l2_offset.into();
-                    }
+            match &mut index {
+                Self::Full(parts) => {
+                    groups.reverse();
+                    parts.push(groups);
+                }
+                Self::Offsets(parts) => {
+                    offsets.positions.reverse();
+                    parts.push(offsets);
+                }
+                Self::Paged { parts, .. } => {
                     pages.reverse();
                     parts.push(pages);
                 }
-                parts.reverse();
-                Ok(Self::Paged {
-                    file: Arc::new(file),
-                    parts,
-                })
             }
-            _ => Ok(Self::Full(groups)),
         }
+        ensure!(end == 0, "invalid first block offset");
+        match &mut index {
+            Self::Full(parts) => parts.reverse(),
+            Self::Offsets(parts) => parts.reverse(),
+            Self::Paged { parts, .. } => parts.reverse(),
+        }
+        Ok((index, rows))
     }
 
     pub fn mode(&self) -> crate::ResidentIndex {

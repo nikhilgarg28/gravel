@@ -75,6 +75,11 @@ impl DB {
             options.wal_fsync_interval_ms != Some(0),
             "zero WAL sync interval"
         );
+        ensure!(options.blocks.target_bytes > 0, "zero block target");
+        ensure!(
+            zstd::compression_level_range().contains(&options.blocks.zstd_level),
+            "invalid zstd level"
+        );
         if let crate::Compaction::Tiered {
             fan_in,
             max_input_bytes,
@@ -487,6 +492,7 @@ impl Inner {
                 inputs,
                 bottom: span.start == 0,
             },
+            options.blocks,
         )
         .await?;
         let table = DiskTable::open_for_db(id, &options, bottom_index).await?;
@@ -566,10 +572,18 @@ impl Inner {
                         id,
                         &sealed,
                         crate::disk::Build::Full(&current),
+                        options.blocks,
                     )
                     .await?;
                 } else {
-                    DiskTable::build(dir.clone(), id, &sealed).await?;
+                    DiskTable::build_from(
+                        dir.clone(),
+                        id,
+                        &sealed,
+                        crate::disk::Build::Flush,
+                        options.blocks,
+                    )
+                    .await?;
                 }
                 DiskTable::open_for_db(id, &options, rewrite || current.tables().next().is_none())
                     .await

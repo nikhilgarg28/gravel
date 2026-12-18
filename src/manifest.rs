@@ -255,6 +255,7 @@ pub mod fbs {
                 link_runs: true,
                 cache_limits: None,
                 compaction: Default::default(),
+                blocks: Default::default(),
                 index_residency: Default::default(),
                 data_dir,
                 max_memtables,

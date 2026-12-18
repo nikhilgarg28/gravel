@@ -111,7 +111,7 @@ impl DiskTable {
         match (&self.l1_groups, bottom) {
             (Index::Full(_), true) => {
                 let Some(l1_groups) = self.l1_groups.to_offsets(self.data_len) else {
-                    return Ok(None); // Non-dense legacy groups need their counts.
+                    return Ok(None);
                 };
                 Ok(Some(Self {
                     incarnation: self.incarnation,
@@ -323,12 +323,13 @@ impl DiskTable {
             data_len,
         })
     }
+    #[cfg(test)]
     pub(crate) async fn build(
         dir: PathBuf,
         id: TableId,
         memtable: &Memtable,
     ) -> anyhow::Result<()> {
-        Self::build_from(dir, id, memtable, Build::Flush).await
+        Self::build_from(dir, id, memtable, Build::Flush, Default::default()).await
     }
 
     pub(crate) async fn build_from(
@@ -336,6 +337,7 @@ impl DiskTable {
         id: TableId,
         memtable: &Memtable,
         build: Build<'_>,
+        blocks: crate::BlockOptions,
     ) -> anyhow::Result<()> {
         let (level, inputs, bottom) = match build {
             Build::Flush => (0, vec![], false),
@@ -390,6 +392,7 @@ impl DiskTable {
         let mut filter = crate::links::FilterBuilder::new(bound)?;
         let mut sigs = Vec::new();
         let mut entries = Vec::with_capacity(28);
+        let mut encoder = Encoder::new(blocks.zstd_level)?;
 
         for partition in 0..num_partitions {
             let offset = index_offset;
@@ -399,49 +402,62 @@ impl DiskTable {
             let mut current = memtable.inner().range(start..end).peekable();
             let mut merge = Merge::start(&inputs, partition as usize).await?;
             let mut next = merge.next().await?;
+            let mut pending = None;
             loop {
                 entries.clear();
                 let mut fps = [0u16; 28];
+                let mut bytes = 0u64;
                 while entries.len() < 28 {
-                    // The sealed memtable is always newer than every run.
-                    let ordering = match (current.peek(), &next) {
-                        (Some(((.., h, k, o), _)), Some(((hash, key, ordinal), _))) => {
-                            (h, k, o).cmp(&(hash, key, ordinal))
-                        }
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => break,
-                    };
-                    let ((h, k, o), mut v) = if ordering.is_gt() {
-                        std::mem::replace(&mut next, merge.next().await?).unwrap()
+                    let ((h, k, o), v) = if let Some(row) = pending.take() {
+                        row
                     } else {
-                        if ordering.is_eq() {
-                            next = merge.next().await?;
+                        // The sealed memtable is always newer than every run.
+                        let ordering = match (current.peek(), &next) {
+                            (Some(((.., h, k, o), _)), Some(((hash, key, ordinal), _))) => {
+                                (h, k, o).cmp(&(hash, key, ordinal))
+                            }
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => break,
+                        };
+                        let ((h, k, o), mut v) = if ordering.is_gt() {
+                            std::mem::replace(&mut next, merge.next().await?).unwrap()
+                        } else {
+                            if ordering.is_eq() {
+                                next = merge.next().await?;
+                            }
+                            let ((_, h, k, o), v) = current.next().unwrap();
+                            ((*h, k.clone(), *o), v.clone())
+                        };
+                        if !inputs.is_empty() || bottom {
+                            if v.is_expired() {
+                                v = Value::Tombstone;
+                            }
+                            if bottom && matches!(v, Value::Tombstone) {
+                                continue;
+                            }
                         }
-                        let ((_, h, k, o), v) = current.next().unwrap();
-                        ((*h, k.clone(), *o), v.clone())
+                        ((h, k, o), v)
                     };
-                    if !inputs.is_empty() || bottom {
-                        if v.is_expired() {
-                            v = Value::Tombstone;
-                        }
-                        if bottom && matches!(v, Value::Tombstone) {
-                            continue;
-                        }
+                    let len = 14 + k.len() as u64 + v.size();
+                    if !entries.is_empty() && bytes + len > blocks.target_bytes as u64 {
+                        pending = Some(((h, k, o), v));
+                        break;
                     }
+                    bytes += len;
                     filter.insert(h);
                     if entries.is_empty() {
                         sigs.push(combine(h, o));
                     }
                     fps[entries.len()] = utils::fingerprint(h, o);
-                    row_bytes += 14 + k.len() as u64 + v.size();
+                    row_bytes += len;
                     entries.push((k, h, o, v));
                 }
                 if entries.is_empty() {
                     break;
                 }
                 let l2_offset = data_offset;
-                let size = write_data(&mut data_writer, &entries).await?;
+                let size = encoder.write(&mut data_writer, &entries).await?;
                 data_offset = data_offset
                     .checked_add(size.try_into()?)
                     .context("table exceeds 32-bit offsets")?;
@@ -547,53 +563,77 @@ impl tokio::io::AsyncWrite for CheckedIndex {
     }
 }
 
-async fn write_data(
-    file: &mut BufWriter<File>,
-    entries: &[(Bytes, u64, u64, Value)],
-) -> anyhow::Result<u64> {
-    // Serialize entries in row-order format
-    let mut buffer = Vec::new();
-
-    for (key, _hash, ordinal, value) in entries {
-        // key_len: u16
-        buffer.extend_from_slice(&(key.len() as u16).to_le_bytes());
-        // key_bytes
-        buffer.extend_from_slice(key);
-        // ordinal: u64
-        buffer.extend_from_slice(&ordinal.to_le_bytes());
-
-        match value {
-            Value::Tombstone => {
-                // expiry: u32 (0 for tombstone)
-                buffer.extend_from_slice(&0u32.to_le_bytes());
-                // value_kind: u8 (0 = Tombstone)
-                buffer.push(0);
-                // value_len: u32 (0 for tombstone)
-                buffer.extend_from_slice(&0u32.to_le_bytes());
-            }
-            Value::Data { bytes, expiry } => {
-                // expiry: u32
-                let expiry_val = expiry.map(|e| e.get()).unwrap_or(0);
-                buffer.extend_from_slice(&expiry_val.to_le_bytes());
-                // value_kind: u8 (1 = Data)
-                buffer.push(1);
-                // value_len: u32
-                buffer.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                // value_bytes
-                buffer.extend_from_slice(bytes);
-            }
-        }
+// One Zstd context and two reusable buffers per builder. Keep the v2
+// length, CRC and standard Zstd frame layout for every compression level.
+struct Encoder {
+    codec: zstd::bulk::Compressor<'static>,
+    plain: Vec<u8>,
+    compressed: Vec<u8>,
+}
+impl Encoder {
+    fn new(level: i32) -> anyhow::Result<Self> {
+        Ok(Self {
+            codec: zstd::bulk::Compressor::new(level)?,
+            plain: Vec::new(),
+            compressed: Vec::new(),
+        })
     }
 
-    // Compress with zstd (level 3)
-    let compressed = zstd::bulk::compress(&buffer, 3)?;
+    async fn write(
+        &mut self,
+        file: &mut BufWriter<File>,
+        entries: &[(Bytes, u64, u64, Value)],
+    ) -> anyhow::Result<u64> {
+        let buffer = &mut self.plain;
+        buffer.clear();
 
-    // Write compressed size (u32) then compressed data
-    file.write_u32_le(u32::try_from(compressed.len())?).await?;
-    file.write_u32_le(crc32fast::hash(&compressed)).await?;
-    file.write_all(&compressed).await?;
+        for (key, _hash, ordinal, value) in entries {
+            // key_len: u16
+            buffer.extend_from_slice(&(key.len() as u16).to_le_bytes());
+            // key_bytes
+            buffer.extend_from_slice(key);
+            // ordinal: u64
+            buffer.extend_from_slice(&ordinal.to_le_bytes());
 
-    Ok(8 + compressed.len() as u64)
+            match value {
+                Value::Tombstone => {
+                    // expiry: u32 (0 for tombstone)
+                    buffer.extend_from_slice(&0u32.to_le_bytes());
+                    // value_kind: u8 (0 = Tombstone)
+                    buffer.push(0);
+                    // value_len: u32 (0 for tombstone)
+                    buffer.extend_from_slice(&0u32.to_le_bytes());
+                }
+                Value::Data { bytes, expiry } => {
+                    // expiry: u32
+                    let expiry_val = expiry.map(|e| e.get()).unwrap_or(0);
+                    buffer.extend_from_slice(&expiry_val.to_le_bytes());
+                    // value_kind: u8 (1 = Data)
+                    buffer.push(1);
+                    // value_len: u32
+                    buffer.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    // value_bytes
+                    buffer.extend_from_slice(bytes);
+                }
+            }
+        }
+
+        let compressed = &mut self.compressed;
+        compressed.clear();
+        compressed.try_reserve_exact(zstd::zstd_safe::compress_bound(buffer.len()))?;
+        self.codec.compress_to_buffer(buffer, compressed)?;
+
+        // Write compressed size (u32) then compressed data
+        file.write_u32_le(u32::try_from(compressed.len())?).await?;
+        file.write_u32_le(crc32fast::hash(compressed)).await?;
+        file.write_all(compressed).await?;
+        let size = 8 + compressed.len() as u64;
+        if buffer.capacity() > REUSE_LIMIT {
+            *buffer = Vec::new();
+            *compressed = Vec::new();
+        }
+        Ok(size)
+    }
 }
 
 // compile time assert that the struct is exactly 64 bytes

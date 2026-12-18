@@ -41,6 +41,9 @@ pub struct RunStats {
     pub id: u64,
     pub level: u8,
     pub file_bytes: u64,
+    /// Encoded, uncompressed row bytes charged against the automatic
+    /// merge ceiling. Legacy files without this metadata report None.
+    pub row_bytes: Option<u64>,
     /// Heap capacity for group locating and fingerprint data, excluding
     /// Elias–Fano structures, Bloom filters and page cache.
     pub group_bytes: usize,

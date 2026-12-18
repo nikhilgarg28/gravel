@@ -172,22 +172,27 @@ impl Runs {
         if options.cache_limits.is_some() {
             return None;
         }
+        // Drop only the oldest item on overflow. A smaller suffix can
+        // still form a complete eligible window with subsequent files.
         let mut level = 0;
-        let mut first = 0;
+        let mut window = std::collections::VecDeque::new();
         let mut bytes = 0;
         for (i, table) in self.tables().enumerate() {
-            if level != table.level || table.row_bytes > max_input_bytes - bytes {
-                first = i;
+            if level != table.level || table.row_bytes > max_input_bytes {
                 level = table.level;
+                window.clear();
                 bytes = 0;
             }
             if level == u8::MAX || table.row_bytes > max_input_bytes {
-                first = i + 1;
                 continue;
             }
+            while table.row_bytes > max_input_bytes - bytes {
+                bytes -= window.pop_front().unwrap();
+            }
+            window.push_back(table.row_bytes);
             bytes += table.row_bytes;
-            if i + 1 - first == fan_in {
-                return Some(first..i + 1);
+            if window.len() == fan_in {
+                return Some(i + 1 - fan_in..i + 1);
             }
         }
         None

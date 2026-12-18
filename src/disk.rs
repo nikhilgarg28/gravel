@@ -56,6 +56,7 @@ impl DiskTable {
             id: self.id.as_u64(),
             level: self.level,
             file_bytes: self.file_bytes,
+            row_bytes: (self.row_bytes != u64::MAX).then_some(self.row_bytes),
             group_bytes: self.l1_groups.heap_bytes(),
             index: self.l1_groups.mode(),
         }

@@ -224,6 +224,27 @@ impl DB {
                 }
             }
         }
+        // No builders can be active while opening under the directory lock.
+        // An interrupted rewrite may have stopped before either final rename.
+        let staging = dir.join("tmp");
+        if fs::symlink_metadata(&staging)
+            .await
+            .is_ok_and(|m| m.is_dir())
+        {
+            let mut files = fs::read_dir(staging).await?;
+            while let Some(file) = files.next_entry().await? {
+                let name = file.file_name();
+                let Some((prefix, suffix)) = name.to_str().and_then(|n| n.split_once('.')) else {
+                    continue;
+                };
+                if matches!(suffix, "index.grvl" | "data.grvl")
+                    && uuid::Uuid::parse_str(prefix).is_ok_and(|id| id.to_string() == prefix)
+                    && file.file_type().await?.is_file()
+                {
+                    fs::remove_file(file.path()).await?;
+                }
+            }
+        }
         let sealed = Arc::new(pending.iter().map(|(m, _)| m.clone()).collect());
         let db = Self(Arc::new(Inner {
             writer: Mutex::new(Writer {

@@ -124,6 +124,22 @@ impl DiskTable {
             l0_efs.push(ef);
             l1_groups.push(groups);
         }
+        // Consecutive blocks are contiguous, including across partitions.
+        // Use three spare in-memory bytes for a one-read fast path. The
+        // original v2 representation stays unchanged on disk.
+        let mut end = data_len;
+        for group in l1_groups.iter_mut().flatten().rev() {
+            let start = u64::from(group.l2_offset);
+            ensure!(start + 8 < end, "invalid block offsets");
+            let len = end - start;
+            group.frame_bytes = if len < 1 << 24 {
+                len.to_le_bytes()[..3].try_into()?
+            } else {
+                [0; 3]
+            };
+            end = start;
+        }
+        ensure!(end == 0, "invalid first block offset");
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| {
             m.index_bytes += l0_efs.capacity() * size_of::<EF>()
@@ -264,7 +280,7 @@ impl DiskTable {
                 l2_offset,
                 num_entries: entries.len() as u8,
                 fps,
-                _padding: [0; 3],
+                frame_bytes: [0; 3],
             };
             groups.push(group);
         }
@@ -394,7 +410,7 @@ const _: () = assert!(std::mem::size_of::<Group>() == 64, "Group must be 64 byte
 struct Group {
     l2_offset: u32,
     num_entries: u8,
-    _padding: [u8; 3],
+    frame_bytes: [u8; 3],
     fps: [u16; 28],
 }
 impl Group {
@@ -447,7 +463,7 @@ impl Group {
 
     /// Write takes a writer
     async fn write(&self, writer: &mut BufWriter<File>) -> anyhow::Result<u64> {
-        writer.write_all(&self._padding.as_slice()).await?;
+        writer.write_all(&[0; 3]).await?;
         writer
             .write_all(self.l2_offset.to_le_bytes().as_slice())
             .await?;
@@ -471,7 +487,7 @@ impl Group {
             fps[i] = u16::from_le_bytes(data);
         }
         Ok(Self {
-            _padding: buf[0..3].try_into().unwrap(),
+            frame_bytes: [0; 3],
             l2_offset: u32::from_le_bytes(buf[3..7].try_into().unwrap()),
             num_entries: buf[7],
             fps,
@@ -591,121 +607,97 @@ fn read_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io
 }
 
 impl DiskTable {
-    async fn read_group(&self, group: &Group) -> anyhow::Result<Vec<(Bytes, u64, Value)>> {
+    async fn read_group(
+        &self,
+        group: &Group,
+        key: &Bytes,
+        min: u64,
+        max: u64,
+    ) -> anyhow::Result<Vec<(u64, Value)>> {
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.reads += 1);
         let file = self.data_file.clone();
-        let offset = group.l2_offset as u64;
+        let offset = u64::from(group.l2_offset);
         let data_len = self.data_len;
         let count = group.num_entries as usize;
+        let [a, b, c] = group.frame_bytes;
+        let size = u32::from_le_bytes([a, b, c, 0]) as usize;
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        if size != 0 && crate::IoBackend::current() == crate::IoBackend::IoUring {
+            let frame = crate::io_backend::ring_read(&file, offset, size).await?;
+            return decode(&frame, count, key, min, max);
+        }
+        let key = key.clone();
         tokio::task::spawn_blocking(move || {
-            let mut header = [0; 8];
-            read_at(&file, &mut header, offset)?;
-            let size = u32::from_le_bytes(header[..4].try_into()?) as usize;
-            ensure!(offset + 8 + size as u64 <= data_len, "invalid group length");
-            let mut compressed = vec![0; size];
-            read_at(&file, &mut compressed, offset + 8)?;
-            ensure!(
-                crc32fast::hash(&compressed).to_le_bytes() == header[4..],
-                "group checksum mismatch"
-            );
-            let buffer = zstd::decode_all(compressed.as_slice())?;
-            let entries = parse_row_order_entries(&buffer)?;
-            ensure!(entries.len() == count, "invalid record count");
-            Ok(entries)
+            let size = if size == 0 {
+                // Rare oversized frames cannot fit the inline length.
+                let mut header = [0; 4];
+                read_at(&file, &mut header, offset)?;
+                let len = u32::from_le_bytes(header) as u64 + 8;
+                ensure!(offset + len <= data_len, "invalid group length");
+                usize::try_from(len)?
+            } else {
+                size
+            };
+            let mut frame = vec![0; size];
+            read_at(&file, &mut frame, offset)?;
+            decode(&frame, count, &key, min, max)
         })
         .await?
     }
 }
 
-/// Parse row-order entries from decompressed buffer
-fn parse_row_order_entries(buffer: &[u8]) -> anyhow::Result<Vec<(Bytes, u64, Value)>> {
-    let mut entries = Vec::new();
-    let mut offset = 0;
-
-    while offset < buffer.len() {
-        // Read key_len: u16
-        if offset + 2 > buffer.len() {
-            break;
-        }
-        let key_len = u16::from_le_bytes([buffer[offset], buffer[offset + 1]]) as usize;
-        offset += 2;
-
-        // Read key_bytes
-        if offset + key_len > buffer.len() {
-            break;
-        }
-        let key = Bytes::copy_from_slice(&buffer[offset..offset + key_len]);
-        offset += key_len;
-
-        // Read ordinal: u64
-        if offset + 8 > buffer.len() {
-            break;
-        }
-        let ordinal = u64::from_le_bytes([
-            buffer[offset],
-            buffer[offset + 1],
-            buffer[offset + 2],
-            buffer[offset + 3],
-            buffer[offset + 4],
-            buffer[offset + 5],
-            buffer[offset + 6],
-            buffer[offset + 7],
-        ]);
-        offset += 8;
-
-        // Read expiry: u32
-        if offset + 4 > buffer.len() {
-            break;
-        }
-        let expiry_val = u32::from_le_bytes([
-            buffer[offset],
-            buffer[offset + 1],
-            buffer[offset + 2],
-            buffer[offset + 3],
-        ]);
-        offset += 4;
-
-        // Read value_kind: u8
-        if offset >= buffer.len() {
-            break;
-        }
-        let value_kind = buffer[offset];
-        offset += 1;
-
-        // Read value_len: u32
-        if offset + 4 > buffer.len() {
-            break;
-        }
-        let value_len = u32::from_le_bytes([
-            buffer[offset],
-            buffer[offset + 1],
-            buffer[offset + 2],
-            buffer[offset + 3],
-        ]) as usize;
-        offset += 4;
-
-        // Read value_bytes (if Data)
-        let value = if value_kind == 0 {
-            Value::Tombstone
-        } else {
-            if offset + value_len > buffer.len() {
-                break;
-            }
-            let bytes = Bytes::copy_from_slice(&buffer[offset..offset + value_len]);
-            offset += value_len;
-            let expiry = if expiry_val == 0 {
-                None
+// Validate every row but only allocate values for exact, in-range matches.
+// No returned slice keeps an entire decompressed group alive.
+fn decode(
+    frame: &[u8],
+    count: usize,
+    key: &[u8],
+    min: u64,
+    max: u64,
+) -> anyhow::Result<Vec<(u64, Value)>> {
+    let (header, compressed) = frame.split_at_checked(8).context("short group")?;
+    ensure!(
+        u32::from_le_bytes(header[..4].try_into()?) as usize == compressed.len(),
+        "invalid group length"
+    );
+    ensure!(
+        crc32fast::hash(compressed).to_le_bytes() == header[4..],
+        "group checksum mismatch"
+    );
+    let buffer = zstd::decode_all(compressed)?;
+    let mut data = buffer.as_slice();
+    let mut rows = Vec::new();
+    for _ in 0..count {
+        let key_len = u16::from_le_bytes(
+            data.split_off(..2)
+                .context("short key length")?
+                .try_into()?,
+        ) as usize;
+        let row_key = data.split_off(..key_len).context("short key")?;
+        let fields = data.split_off(..17).context("short record")?;
+        let ordinal = u64::from_le_bytes(fields[..8].try_into()?);
+        let expiry = u32::from_le_bytes(fields[8..12].try_into()?);
+        let size = u32::from_le_bytes(fields[13..17].try_into()?) as usize;
+        ensure!(
+            fields[12] == 1 || (fields[12] == 0 && expiry == 0 && size == 0),
+            "bad row kind"
+        );
+        let bytes = data.split_off(..size).context("short value")?;
+        if row_key == key && (min..=max).contains(&ordinal) {
+            let value = if fields[12] == 0 {
+                Value::Tombstone
             } else {
-                std::num::NonZeroU32::new(expiry_val)
+                Value::Data {
+                    bytes: Bytes::copy_from_slice(bytes),
+                    expiry: std::num::NonZeroU32::new(expiry),
+                }
             };
-            Value::Data { bytes, expiry }
-        };
-
-        entries.push((key, ordinal, value));
+            rows.push((ordinal, value));
+        }
     }
-
-    Ok(entries)
+    ensure!(data.is_empty(), "extra group data");
+    Ok(rows)
 }
 
 #[derive(Debug, Clone)]
@@ -770,13 +762,9 @@ impl ROTable for DiskTable {
             #[cfg(feature = "bench-metrics")]
             crate::metrics::record(|m| m.groups += 1);
             if group.contains::<0xffff>(fp) {
-                // read group data
-                let entries = self.read_group(group).await?;
-                // search for exact match
-                for (k, o, v) in entries {
-                    if k == *key && o == ordinal {
-                        return Ok(Some(v));
-                    }
+                if let Some((_, value)) = self.read_group(group, key, ordinal, ordinal).await?.pop()
+                {
+                    return Ok(Some(value));
                 }
             }
         }
@@ -822,23 +810,7 @@ impl ROTable for DiskTable {
             if !group.may_contain_range(key_hash, o_min, o_max) {
                 continue;
             }
-            // Read and parse group data
-            let entries = self.read_group(group).await?;
-
-            // Filter by exact key match and ordinal range
-            for (k, o, v) in entries {
-                if k == *key && o >= o_min && o <= o_max {
-                    results.push((o, v));
-
-                    // Apply limit if specified
-                    if let Some(lim) = limit {
-                        if results.len() >= lim {
-                            break;
-                        }
-                    }
-                }
-            }
-
+            results.extend(self.read_group(group, key, o_min, o_max).await?);
             // Check if we've hit the limit
             if let Some(lim) = limit {
                 if results.len() >= lim {
@@ -881,7 +853,7 @@ mod tests {
             let mut group = Group {
                 num_entries: n,
                 l2_offset: 0,
-                _padding: [0; 3],
+                frame_bytes: [0; 3],
                 fps: [0; 28],
             };
             for (i, fp) in group.fps[..n as usize].iter_mut().enumerate() {
@@ -933,7 +905,7 @@ mod tests {
         let mut group = Group {
             num_entries: 1,
             l2_offset: 0,
-            _padding: [0; 3],
+            frame_bytes: [0; 3],
             fps: [0; 28],
         };
         group.fps[0] = utils::fingerprint(hash, u64::MAX);

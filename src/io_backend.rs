@@ -1,0 +1,68 @@
+use anyhow::{Result, bail};
+
+/// Read backend for compressed groups on shard threads. WALs, table builds
+/// and metadata operations use the portable Tokio file API in every mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoBackend {
+    /// Use io_uring if compiled and permitted by this host.
+    Auto,
+    Positional,
+    /// Fail startup if a worker cannot create its ring.
+    IoUring,
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+thread_local! {
+    static RING: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+impl IoBackend {
+    pub(crate) fn run(self, work: impl Future<Output = Result<()>>) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        if self != Self::Positional {
+            // Probe first. On restricted hosts avoid constructing Tokio
+            // resources before learning that the kernel refuses ring setup.
+            let ring = tokio_uring::uring_builder().build(8).and_then(|probe| {
+                drop(probe);
+                tokio_uring::Runtime::new(&tokio_uring::builder())
+            });
+            match ring {
+                Ok(rt) => {
+                    RING.set(true);
+                    return rt.block_on(work);
+                }
+                Err(err) if self == Self::IoUring => bail!("cannot initialize io_uring: {err}"),
+                Err(_) => {}
+            }
+        }
+        if self == Self::IoUring {
+            bail!("io_uring requires Linux and the io-uring feature");
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(work)
+    }
+
+    pub(crate) fn current() -> Self {
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        if RING.get() {
+            return Self::IoUring;
+        }
+        Self::Positional
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub(crate) async fn ring_read(file: &std::fs::File, offset: u64, size: usize) -> Result<Vec<u8>> {
+    // The ring owns the buffer and descriptor through completion, including
+    // when a caller cancels its read. Keep the !Send file local to this worker.
+    let fd = file.try_clone()?;
+    tokio_uring::spawn(async move {
+        let local = tokio_uring::fs::File::from_std(fd);
+        let (result, bytes) = local.read_exact_at(vec![0; size], offset).await;
+        result?;
+        Ok(bytes)
+    })
+    .await?
+}

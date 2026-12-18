@@ -7,6 +7,7 @@ mod error;
 #[rustfmt::skip]
 #[allow(unused_imports, dead_code, unsafe_op_in_unsafe_fn, mismatched_lifetime_syntaxes)]
 mod generated;
+mod io_backend;
 mod links;
 mod manifest;
 mod memtable;
@@ -20,6 +21,7 @@ mod utils;
 pub use db::DB;
 pub use disk::DiskTable as GravelTable;
 pub use error::{GravelError, GravelResult};
+pub use io_backend::IoBackend;
 pub use options::{CacheLimits, DBOptions};
 pub use sharded::{ShardOptions, ShardedDB};
 pub use table::{ROTable, Table, TableId, Value, WriteBatch};

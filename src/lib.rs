@@ -13,6 +13,7 @@ mod memtable;
 #[cfg(feature = "bench-metrics")]
 pub mod metrics;
 mod options;
+mod sharded;
 mod table;
 mod utils;
 
@@ -20,4 +21,5 @@ pub use db::DB;
 pub use disk::DiskTable as GravelTable;
 pub use error::{GravelError, GravelResult};
 pub use options::{CacheLimits, DBOptions};
+pub use sharded::{ShardOptions, ShardedDB};
 pub use table::{ROTable, Table, TableId, Value, WriteBatch};

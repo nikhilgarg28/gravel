@@ -8,6 +8,7 @@ description = "A hash-based LSM key-value store with ordered scans within a key"
 repository = "https://github.com/nikhilgarg28/gravel"
 
 [dependencies]
+clockworker = { git = "https://github.com/nikhilgarg28/clockworker", rev = "68ce1b45a4fffb7a98598d595ed931f6e4397cbb" }
 tokio = { version = "1.40", features = ["full"] }
 async-trait = "0.1.87"
 anyhow = "1.0"

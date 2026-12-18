@@ -38,8 +38,7 @@ struct View {
 }
 
 impl DB {
-    /// Open a new or existing database. Partition count is fixed at creation.
-    pub async fn open(options: DBOptions) -> Result<Self> {
+    pub(crate) fn validate(options: &DBOptions) -> Result<()> {
         ensure!(
             (1..=u16::MAX as u64).contains(&options.num_partitions),
             "invalid partition count"
@@ -58,7 +57,10 @@ impl DB {
                 "zero cache limit"
             );
         }
-        let dir = &options.data_dir;
+        Ok(())
+    }
+
+    pub(crate) async fn lock_directory(dir: &std::path::Path) -> Result<std::fs::File> {
         fs::create_dir_all(dir).await?;
         let lock = std::fs::File::options()
             .read(true)
@@ -68,6 +70,18 @@ impl DB {
             .open(dir.join("LOCK"))?;
         lock.try_lock()
             .context("database directory already in use")?;
+        Ok(lock)
+    }
+
+    /// Open a new or existing database. Partition count is fixed at creation.
+    pub async fn open(options: DBOptions) -> Result<Self> {
+        Self::validate(&options)?;
+        let dir = &options.data_dir;
+        let lock = Self::lock_directory(dir).await?;
+        ensure!(
+            !fs::try_exists(dir.join("SHARDS")).await?,
+            "use ShardedDB for this directory"
+        );
         let mut runs = Runs::default();
         let mut pending = VecDeque::new();
         let (mut manifest, wal, wal_bytes, active) =
@@ -186,7 +200,7 @@ impl DB {
     /// Sync all prior writes and wait for their publication as immutable tables.
     pub async fn flush(&self) -> GravelResult<()> {
         let db = self.0.clone();
-        tokio::spawn(async move {
+        crate::sharded::background(async move {
             {
                 let mut writer = db.writer.lock().await;
                 writer.check()?;
@@ -421,11 +435,11 @@ impl Table for DB {
                 writer.record(result)?;
                 if writer.pending.len() == 1 {
                     let worker = db.clone();
-                    tokio::spawn(async move {
+                    drop(crate::sharded::background(async move {
                         if let Err(err) = worker.drain().await {
                             eprintln!("Gravel flush failed: {err:#}");
                         }
-                    });
+                    }));
                 }
             }
             Ok(())

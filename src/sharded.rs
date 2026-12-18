@@ -1,0 +1,355 @@
+//! Stable key placement over a configurable set of single-owner threads.
+use crate::{DB, DBOptions, GravelError, GravelResult, Table, TableId, WriteBatch, utils};
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use clockworker::{Executor, ExecutorBuilder};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::thread;
+use tokio::fs;
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+const FOREGROUND: u8 = 0;
+const BACKGROUND: u8 = 1;
+thread_local! {
+    static OWNER: RefCell<Weak<Executor<u8>>> = RefCell::default();
+}
+
+// DB also works standalone on a normal Tokio runtime. Within a worker, put
+// flush and threshold-triggered builds on the lower-share Clockworker queue.
+pub(crate) fn background<T: Send + 'static>(
+    job: impl Future<Output = T> + Send + 'static,
+) -> oneshot::Receiver<T> {
+    let (tx, rx) = oneshot::channel();
+    let task = async move {
+        let _ = tx.send(job.await);
+    };
+    if let Some(executor) = OWNER.with(|e| e.borrow().upgrade()) {
+        drop(executor.queue(BACKGROUND).unwrap().spawn(task));
+    } else {
+        tokio::spawn(task);
+    }
+    rx
+}
+
+#[derive(Clone)]
+pub struct ShardOptions {
+    /// Root directory and per-shard settings, including any cache limits.
+    pub db: DBOptions,
+    /// Persisted at creation. A key and all its ordinals share a single shard.
+    pub shards: usize,
+    /// May change across restarts.
+    pub workers: usize,
+    /// Maximum queued requests and maximum concurrent requests per worker.
+    pub queue_depth: usize,
+}
+
+impl ShardOptions {
+    pub fn new(db: DBOptions, workers: usize) -> Self {
+        Self {
+            db,
+            shards: 256,
+            workers,
+            queue_depth: 128,
+        }
+    }
+}
+
+type Reply<T> = oneshot::Sender<GravelResult<T>>;
+enum Request {
+    Get(Bytes, u64, Reply<Option<Bytes>>),
+    Scan(Bytes, u64, u64, Option<usize>, Reply<Vec<(u64, Bytes)>>),
+    Update(WriteBatch, Reply<()>),
+    Flush(Reply<()>),
+}
+
+struct Worker {
+    tx: mpsc::Sender<(usize, Request)>,
+    thread: thread::JoinHandle<Result<()>>,
+}
+
+/// Share with Arc. Each directory belongs to exactly one worker. Use close()
+/// for a synchronous handoff of all directory locks after outstanding jobs.
+pub struct ShardedDB {
+    shards: usize,
+    workers: Vec<Worker>,
+}
+
+impl ShardedDB {
+    pub async fn open(options: ShardOptions) -> Result<Self> {
+        DB::validate(&options.db)?;
+        ensure!((1..=65536).contains(&options.shards), "invalid shard count");
+        ensure!(
+            (1..=options.shards).contains(&options.workers),
+            "invalid worker count"
+        );
+        ensure!(
+            (1..=65536).contains(&options.queue_depth),
+            "invalid queue depth"
+        );
+        let dir = &options.db.data_dir;
+        let lock = Arc::new(DB::lock_directory(dir).await?);
+        let path = dir.join("SHARDS");
+        let layout = format!(
+            "gravel-shards-v1 {} {}\n",
+            options.shards, options.db.num_partitions
+        );
+        if fs::try_exists(&path).await? {
+            ensure!(
+                fs::read_to_string(path).await? == layout,
+                "shard layout mismatch"
+            );
+        } else {
+            let mut entries = fs::read_dir(dir).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                ensure!(
+                    matches!(entry.file_name().to_str(), Some("LOCK" | "SHARDS.tmp")),
+                    "sharded store needs an empty directory or an existing layout"
+                );
+            }
+            let tmp = dir.join("SHARDS.tmp");
+            fs::write(&tmp, layout).await?;
+            fs::File::open(&tmp).await?.sync_all().await?;
+            fs::rename(tmp, path).await?;
+            #[cfg(unix)]
+            fs::File::open(dir).await?.sync_all().await?;
+        }
+
+        let mut db = Self {
+            shards: options.shards,
+            workers: Vec::new(),
+        };
+        let mut startup = Vec::new();
+        for id in 0..options.workers {
+            let (tx, rx) = mpsc::channel(options.queue_depth);
+            let (ready, started) = oneshot::channel();
+            let guard = lock.clone();
+            let config = options.clone();
+            let thread = thread::Builder::new()
+                .name(format!("gravel-{id}"))
+                .spawn(move || {
+                    let _lock = guard;
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(serve(id, config, rx, ready))
+                });
+            match thread {
+                Ok(thread) => db.workers.push(Worker { tx, thread }),
+                Err(e) => {
+                    let _ = db.close().await;
+                    return Err(e.into());
+                }
+            }
+            startup.push(started);
+        }
+        for started in startup {
+            if started.await.is_err() {
+                db.close().await?;
+                anyhow::bail!("worker exited during startup");
+            }
+        }
+        Ok(db)
+    }
+
+    pub fn shard_for(&self, key: &[u8]) -> usize {
+        // Mix again so choosing a shard doesn't fix the bits used for the
+        // partition or the Bloom word within that shard.
+        let mixed = utils::hash(key).wrapping_mul(0x9e3779b97f4a7c15);
+        ((mixed as u128 * self.shards as u128) >> 64) as usize
+    }
+
+    async fn call<T>(
+        &self,
+        shard: usize,
+        request: impl FnOnce(Reply<T>) -> Request,
+    ) -> GravelResult<T> {
+        let (tx, rx) = oneshot::channel();
+        self.workers[shard % self.workers.len()]
+            .tx
+            .send((shard, request(tx)))
+            .await
+            .map_err(|_| anyhow::anyhow!("shard worker stopped"))?;
+        rx.await.context("shard worker dropped response")?
+    }
+
+    pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
+        self.call(self.shard_for(key), |tx| {
+            Request::Get(key.clone(), ordinal, tx)
+        })
+        .await
+    }
+
+    pub async fn scan(
+        &self,
+        key: &Bytes,
+        min: u64,
+        max: u64,
+        limit: Option<usize>,
+    ) -> GravelResult<Vec<(u64, Bytes)>> {
+        self.call(self.shard_for(key), |tx| {
+            Request::Scan(key.clone(), min, max, limit, tx)
+        })
+        .await
+    }
+
+    /// Wait for all prior requests on every worker and publish their tables.
+    pub async fn flush(&self) -> GravelResult<()> {
+        let mut replies = Vec::new();
+        for worker in &self.workers {
+            let (tx, rx) = oneshot::channel();
+            worker
+                .tx
+                .send((0, Request::Flush(tx)))
+                .await
+                .map_err(|_| anyhow::anyhow!("worker stopped"))?;
+            replies.push(rx);
+        }
+        for reply in replies {
+            reply.await.context("flush cancelled")??;
+        }
+        Ok(())
+    }
+
+    /// Drain accepted calls, flush each open shard and join the owner threads.
+    pub async fn close(self) -> Result<()> {
+        let joins: Vec<_> = self.workers.into_iter().map(|w| w.thread).collect();
+        tokio::task::spawn_blocking(move || {
+            let mut outcome = Ok(());
+            for join in joins {
+                let result = join
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked")));
+                outcome = outcome.and(result);
+            }
+            outcome
+        })
+        .await?
+    }
+}
+
+#[async_trait::async_trait]
+impl Table for ShardedDB {
+    fn id(&self) -> TableId {
+        TableId::from_u64(0)
+    }
+
+    async fn update(&self, batch: WriteBatch) -> GravelResult<()> {
+        let Some((first, _, _)) = batch.entries().first() else {
+            return Ok(());
+        };
+        let shard = self.shard_for(first);
+        if batch.entries()[1..]
+            .iter()
+            .any(|(key, _, _)| self.shard_for(key) != shard)
+        {
+            return Err(GravelError::CrossShardBatch);
+        }
+        self.call(shard, |tx| Request::Update(batch, tx)).await
+    }
+}
+
+async fn serve(
+    id: usize,
+    options: ShardOptions,
+    mut rx: mpsc::Receiver<(usize, Request)>,
+    ready: oneshot::Sender<()>,
+) -> Result<()> {
+    let executor = ExecutorBuilder::new()
+        .with_queue(FOREGROUND, 8)
+        .with_queue(BACKGROUND, 1)
+        .with_enable_lifo(false)
+        .build()
+        .map_err(anyhow::Error::msg)?;
+    OWNER.with(|slot| *slot.borrow_mut() = Rc::downgrade(&executor));
+    let foreground = executor.queue(FOREGROUND).unwrap();
+    let permits = Arc::new(Semaphore::new(options.queue_depth));
+    let config = |shard: usize| {
+        let mut db = options.db.clone();
+        db.data_dir.push(format!("shard-{shard:05}"));
+        db
+    };
+    let mut shards = Vec::new();
+    for shard in (id..options.shards).step_by(options.workers) {
+        let opts = config(shard);
+        // Recover existing shards eagerly. A miss on an unused shard needs no files.
+        let db = if fs::try_exists(&opts.data_dir).await? {
+            Some(Rc::new(
+                DB::open(opts)
+                    .await
+                    .with_context(|| format!("opening shard {shard}"))?,
+            ))
+        } else {
+            None
+        };
+        shards.push(db);
+    }
+    if ready.send(()).is_err() {
+        return Ok(());
+    }
+    executor
+        .run_until(async {
+            loop {
+                let next = rx.recv().await;
+                let (shard, op) = match next {
+                    Some((_, Request::Flush(_))) | None => {
+                        // This dispatcher is the only permit issuer. Holding every
+                        // permit is a barrier for all previously submitted tasks.
+                        let _barrier = permits.acquire_many(options.queue_depth as u32).await?;
+                        let mut outcome = Ok(());
+                        for db in shards.iter().flatten() {
+                            outcome = outcome.and(db.flush().await);
+                        }
+                        if let Some((_, Request::Flush(reply))) = next {
+                            let _ = reply.send(outcome);
+                            continue;
+                        }
+                        return outcome.map_err(Into::into);
+                    }
+                    Some(other) => other,
+                };
+                let permit = permits.clone().acquire_owned().await?;
+                let slot = &mut shards[shard / options.workers];
+                if slot.is_none() {
+                    match op {
+                        Request::Get(_, _, tx) => {
+                            let _ = tx.send(Ok(None));
+                            continue;
+                        }
+                        Request::Scan(_, _, _, _, tx) => {
+                            let _ = tx.send(Ok(vec![]));
+                            continue;
+                        }
+                        Request::Update(_, _) => match DB::open(config(shard)).await {
+                            Ok(db) => *slot = Some(Rc::new(db)),
+                            Err(err) => {
+                                if let Request::Update(_, tx) = op {
+                                    let _ = tx.send(Err(err.into()));
+                                }
+                                continue;
+                            }
+                        },
+                        Request::Flush(_) => unreachable!(),
+                    }
+                }
+                let db = slot.as_ref().unwrap().clone();
+                drop(foreground.spawn(async move {
+                    let _permit = permit;
+                    match op {
+                        Request::Get(k, o, tx) => {
+                            let _ = tx.send(db.get(&k, o).await);
+                        }
+                        Request::Scan(k, min, max, limit, tx) => {
+                            let _ = tx.send(db.scan(&k, min, max, limit).await);
+                        }
+                        Request::Update(b, tx) => {
+                            let _ = tx.send(db.update(b).await);
+                        }
+                        Request::Flush(_) => unreachable!(),
+                    }
+                }));
+            }
+        })
+        .await
+}

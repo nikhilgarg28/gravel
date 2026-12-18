@@ -49,7 +49,7 @@ impl DiskTable {
     }
 
     pub async fn open(id: TableId, dir: PathBuf) -> anyhow::Result<Self> {
-        Self::open_with_index(id, dir, crate::IndexResidency::default()).await
+        Self::open_with_index(id, dir, crate::IndexResidency::default(), false).await
     }
 
     pub(crate) fn stats(&self) -> crate::RunStats {
@@ -63,13 +63,28 @@ impl DiskTable {
         }
     }
 
-    pub(crate) async fn open_with_index(
+    pub(crate) async fn open_for_db(
+        id: TableId,
+        options: &crate::DBOptions,
+    ) -> anyhow::Result<Self> {
+        Self::open_with_index(
+            id,
+            options.data_dir.clone(),
+            options.index_residency,
+            options.link_runs,
+        )
+        .await
+    }
+
+    async fn open_with_index(
         id: TableId,
         dir: PathBuf,
         policy: crate::IndexResidency,
+        link_runs: bool,
     ) -> anyhow::Result<Self> {
         let table =
-            tokio::task::spawn_blocking(move || Self::read_index(id, dir, policy)).await??;
+            tokio::task::spawn_blocking(move || Self::read_index(id, dir, policy, link_runs))
+                .await??;
         #[cfg(feature = "bench-metrics")]
         {
             crate::metrics::observe(id, |m| {
@@ -88,6 +103,7 @@ impl DiskTable {
         id: TableId,
         dir: PathBuf,
         policy: crate::IndexResidency,
+        link_runs: bool,
     ) -> anyhow::Result<Self> {
         let index_file = std::fs::File::open(dir.join(format!("{}.index.grvl", id.as_u64())))?;
         let index_len = index_file.metadata()?.len();
@@ -152,8 +168,11 @@ impl DiskTable {
         } else {
             (0, u64::MAX)
         };
-        let mut filter = Vec::with_capacity(filter_len / 8);
-        let mut pos = pos_offset - filter_len;
+        // Still check all bytes and honor the on-disk length when
+        // linking is disabled, but skip allocating an unused copy.
+        let load_len = if link_runs { filter_len } else { 0 };
+        let mut filter = Vec::with_capacity(load_len / 8);
+        let mut pos = pos_offset - load_len;
         while pos < pos_offset {
             let len = (pos_offset - pos).min(buffer.len());
             read_at(&index_file, &mut buffer[..len], pos as u64)?;
@@ -1280,10 +1299,14 @@ mod tests {
         DiskTable::build(dir.path().to_owned(), id, &memtable)
             .await
             .unwrap();
-        let table =
-            DiskTable::open_with_index(id, dir.path().to_owned(), crate::IndexResidency::Full)
-                .await
-                .unwrap();
+        let table = DiskTable::open_with_index(
+            id,
+            dir.path().to_owned(),
+            crate::IndexResidency::Full,
+            false,
+        )
+        .await
+        .unwrap();
         #[cfg(feature = "bench-metrics")]
         crate::metrics::take();
         assert!(table.get(&absent, 0).await.unwrap().is_none());

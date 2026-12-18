@@ -39,6 +39,9 @@ pub struct ShardOptions {
     /// Root directory and per-shard settings, including any cache limits.
     pub db: DBOptions,
     pub io: IoBackend,
+    /// Decoded block payload budget per worker, zero by default. Returned
+    /// values share their blocks and may outlive eviction from this cache.
+    pub decoded_cache_bytes: usize,
     /// Persisted at creation. A key and all its ordinals share a single shard.
     pub shards: usize,
     /// May change across restarts.
@@ -52,6 +55,7 @@ impl ShardOptions {
         Self {
             db,
             io: IoBackend::Auto,
+            decoded_cache_bytes: 0,
             shards: 256,
             workers,
             queue_depth: 128,
@@ -355,6 +359,7 @@ async fn serve(
     mut rx: mpsc::Receiver<(usize, Request)>,
     ready: oneshot::Sender<IoBackend>,
 ) -> Result<()> {
+    crate::block_cache::configure(options.decoded_cache_bytes);
     let executor = ExecutorBuilder::new()
         .with_queue(FOREGROUND, 8)
         .with_queue(BACKGROUND, 1)

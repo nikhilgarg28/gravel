@@ -37,3 +37,7 @@ tokio-uring = { version = "0.5", optional = true }
 [[bench]]
 name = "shards"
 harness = false
+
+[[bench]]
+name = "scaling"
+harness = false

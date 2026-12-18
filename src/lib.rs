@@ -2,6 +2,8 @@ mod db;
 mod disk;
 mod ef;
 mod error;
+#[rustfmt::skip]
+#[allow(unused_imports, dead_code, unsafe_op_in_unsafe_fn, mismatched_lifetime_syntaxes)]
 mod generated;
 mod manifest;
 mod memtable;

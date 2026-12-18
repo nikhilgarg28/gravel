@@ -2,7 +2,6 @@ use crate::error::{GravelError, GravelResult};
 use crate::options::DBOptions;
 use crate::table::TableId;
 use bytes::Bytes;
-use crc32fast::Hasher;
 use flatbuffers::{self, FlatBufferBuilder};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

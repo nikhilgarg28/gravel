@@ -441,6 +441,9 @@ fn main() {
     let args: Vec<_> = std::env::args().collect();
     let flag = |s| args.iter().any(|a| a == s);
     let quick = flag("--quick") || flag("--test");
+    if flag("--level") {
+        return level_trials(quick, flag("--overlap"));
+    }
     if flag("--scan") {
         return scan_trials(quick);
     }
@@ -624,6 +627,93 @@ fn scan_trials(quick: bool) {
                 }
             }
             order.rotate_left(1);
+        }
+    }
+}
+
+// Hold physical row count constant. Consecutive files 0..4, 4..8,
+// etc. form independent directories. Search newer groups first.
+fn level_trials(quick: bool, overlap: bool) {
+    let total = if quick { 16 * 1027 } else { 3 << 20 };
+    let count = if quick { 512 } else { 65536 };
+    println!("files,groups,rows,common,case,layout,index_bytes,trial,queries,elapsed_ns,queries_s");
+    for files in [8, 16] {
+        let per = total / files;
+        let common = if overlap { per / 2 } else { 0 };
+        let distinct = per - common;
+        let keys = common + files * distinct;
+        let mut level = Vec::new();
+        for group in 0..files / FILES {
+            let mut rows: Vec<_> = (0..common + FILES * distinct)
+                .map(|local| {
+                    let (id, files) = if local < common {
+                        (local, 15)
+                    } else {
+                        (
+                            local + group * FILES * distinct,
+                            1 << ((local - common) / distinct),
+                        )
+                    };
+                    Entry {
+                        id,
+                        files,
+                        sig: signature(hash(&key(id)), 0),
+                    }
+                })
+                .collect();
+            rows.sort_unstable_by_key(|e| e.sig);
+            level.push(Fixture::build(&rows, per));
+        }
+        let mut layouts = [Layout::Full, Layout::Linked, Layout::Union];
+        for trial in 0..=if quick { 1 } else { 7 } {
+            for case in ["uniform", "oldest", "newest", "absent"] {
+                let queries: Vec<_> = (0..count)
+                    .map(|j| {
+                        let r = hash(&((trial * count + j) as u64).to_le_bytes()) as usize;
+                        let id = match case {
+                            "oldest" => common + r % distinct,
+                            "newest" => keys - distinct + r % distinct,
+                            "absent" => keys + r % keys,
+                            _ => r % keys,
+                        };
+                        let newest = if id < common {
+                            files - 1
+                        } else {
+                            (id - common) / distinct
+                        };
+                        (key(id), (id < keys).then_some((newest, 56 + 8 * (id % 3))))
+                    })
+                    .collect();
+                for layout in layouts {
+                    let mut out = Vec::with_capacity(count);
+                    let start = Instant::now();
+                    for (k, _) in &queries {
+                        out.push(
+                            level
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find_map(|(g, dir)| dir.get(layout, k, 0).map(|v| (g, v))),
+                        );
+                    }
+                    let ns = start.elapsed().as_nanos();
+                    for (got, (_, want)) in out.iter().zip(&queries) {
+                        assert_eq!(
+                            got.map(|(g, v)| (g * FILES + v[0] as usize, v.len())),
+                            *want
+                        );
+                    }
+                    let bytes: usize = level.iter().map(|d| d.bytes(layout)).sum();
+                    if trial > 0 {
+                        println!(
+                            "{files},{},{total},{common},{case},{layout:?},{bytes},{trial},{count},{ns},{}",
+                            level.len(),
+                            count as u128 * 1_000_000_000 / ns
+                        );
+                    }
+                }
+                layouts.rotate_left(1);
+            }
         }
     }
 }

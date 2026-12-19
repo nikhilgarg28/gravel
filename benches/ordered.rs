@@ -9,6 +9,9 @@ use gravel::{
 use std::time::Instant;
 use xxhash_rust::xxh3::xxh3_64;
 
+#[path = "ordered/columns.rs"]
+mod columns;
+
 fn key(i: usize) -> Bytes {
     let mut k = [0; 32];
     for (j, p) in k.chunks_exact_mut(8).enumerate() {
@@ -57,6 +60,12 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let quick = flag("--quick") || flag("--test");
+    if flag("--columns") {
+        return columns::compare(quick, flag("--lists"), flag("--mixed")).await;
+    }
+    if flag("--fan") {
+        return columns::fan(quick).await;
+    }
     let runs = if flag("--eight") { 8 } else { 1 };
     let size = if flag("--64") { 64 } else { 256 };
     let mixed = flag("--mixed");

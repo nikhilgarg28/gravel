@@ -52,6 +52,11 @@ jobs:
           cargo bench --locked --bench linked -- --quick
           cargo bench --locked --bench linked -- --quick --overlap
           cargo bench --locked --bench linked -- --quick --scan
+          cargo bench --locked --bench linked -- --quick --level
+          cargo bench --locked --bench linked -- --quick --level --overlap
+          cargo bench --locked --bench ordered -- --quick --columns --mixed
+          cargo bench --locked --bench ordered -- --quick --columns --lists
+          cargo bench --locked --bench ordered -- --quick --fan
           cargo bench --locked --bench ordered -- --quick --mixed
           cargo bench --locked --bench ordered -- --quick --scans
           cargo bench --locked --features bench-metrics --bench ordered -- --quick --eight

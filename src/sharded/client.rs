@@ -73,7 +73,16 @@ impl ShardClient<'_> {
                     shard,
                     count,
                 };
-                let _ = reply.send(f(reader).await);
+                // A user callback can unwind. Drop its borrowed read view and
+                // report the failure without terminating unrelated shards.
+                use futures::FutureExt;
+                let result = std::panic::AssertUnwindSafe(async move { f(reader).await })
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(
+                        |_| Err(anyhow::anyhow!("owner read callback panicked").into()),
+                    );
+                let _ = reply.send(result);
             })
         });
         self.tx

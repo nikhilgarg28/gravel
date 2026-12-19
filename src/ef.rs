@@ -45,15 +45,6 @@ impl EliasFanoU128 {
             + self.highs.blocks.capacity() * size_of::<Select0Block>()
     }
 
-    pub(crate) fn prefetch(&self, x: u128) {
-        let h = x >> self.l;
-        if h <= self.max_hi as u128 {
-            if let Some(block) = self.highs.blocks.get(h as usize / SUPER) {
-                crate::utils::prefetch(block);
-            }
-        }
-    }
-
     pub fn build(sorted: &[u128]) -> Self {
         // println!("building ef with sorted: {:?}", sorted);
         let n = sorted.len();

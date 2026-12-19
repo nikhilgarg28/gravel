@@ -47,6 +47,15 @@ async fn shard_endpoints_route_validate_and_drain() {
         .await
         .unwrap();
     assert_eq!(value, Some(Bytes::from("result")));
+    let failure = client
+        .read_on_owner::<(), _>(async |_| panic!("failed callback"))
+        .await;
+    assert!(
+        failure
+            .unwrap_err()
+            .to_string()
+            .contains("callback panicked")
+    );
     let mut replies = Vec::new();
     for i in 0..32 {
         let (tx, rx) = oneshot::channel();

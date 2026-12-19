@@ -72,3 +72,7 @@ required-features = ["bench-lmdb"]
 name = "small"
 harness = false
 required-features = ["bench-lmdb"]
+
+[[bench]]
+name = "ordered"
+harness = false

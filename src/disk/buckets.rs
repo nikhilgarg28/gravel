@@ -99,9 +99,17 @@ impl Buckets {
     }
 
     pub fn get(&self, map: Option<&Bytes>, key: &[u8], hash: u64) -> anyhow::Result<Option<Value>> {
+        #[cfg(feature = "bench-metrics")]
+        crate::metrics::record(|m| m.runs += 1);
         let part = &self.0[utils::partition_from_hash(hash, self.0.len() as u64) as usize];
         for g in &part.groups[home(hash, part.homes)..] {
+            #[cfg(feature = "bench-metrics")]
+            crate::metrics::record(|m| m.groups += 1);
             let mut mask = g.matching_lanes::<0xffff>(tag(hash));
+            #[cfg(feature = "bench-metrics")]
+            if mask != 0 {
+                crate::metrics::record(|m| m.reads += 1);
+            }
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize / 2;
                 let (k, v) = row(map.context("missing bucket data")?, g, lane)?;

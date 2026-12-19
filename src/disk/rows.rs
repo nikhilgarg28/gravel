@@ -1,0 +1,188 @@
+//! v5 ordered raw groups. The index remains one 64-byte line per 28
+//! fingerprints. A full resident group also describes how to find a
+//! matching lane in the mapping. Scans, merges and ordinary file reads
+//! use the checked frame, independently of the index residency policy.
+use super::*;
+
+const VARIABLE: usize = 1 << 23;
+const MIN_ROW: usize = 4 + 2 + 8 + 4 + 1 + 4;
+
+pub(super) fn size(key: &Bytes, v: &Value) -> usize {
+    MIN_ROW
+        + key.len()
+        + match v {
+            Value::Tombstone => 0,
+            Value::Data { bytes, .. } => bytes.len(),
+        }
+}
+
+// Payload starts with a stride, or zero followed by n+1 relative offsets.
+// The complete frame also has the traditional length and CRC prefix.
+pub(super) fn directory(
+    buf: &mut Vec<u8>,
+    entries: &[(Bytes, u64, u64, Value)],
+) -> anyhow::Result<bool> {
+    let len = |(k, _, _, v): &(Bytes, u64, u64, Value)| size(k, v);
+    let stride = len(&entries[0]);
+    let uniform = stride < VARIABLE && entries.iter().all(|e| len(e) == stride);
+    if uniform {
+        buf.extend_from_slice(&(stride as u32).to_le_bytes());
+    } else {
+        buf.extend_from_slice(&[0; 4]);
+        let mut pos = (entries.len() + 1) * 4;
+        buf.extend_from_slice(&(pos as u32).to_le_bytes());
+        for entry in entries {
+            pos = pos
+                .checked_add(len(entry))
+                .context("row directory overflow")?;
+            buf.extend_from_slice(&u32::try_from(pos)?.to_le_bytes());
+        }
+    }
+    Ok(uniform)
+}
+
+// On disk one reserved group byte distinguishes fixed from variable.
+// At open derive the stride from checked frame boundaries, so the point
+// path can jump straight to a fixed row without fetching a data header.
+pub(super) fn set_layout(g: &mut Group, uniform: u8, end: u64) -> anyhow::Result<()> {
+    let n = usize::from(g.num_entries);
+    let len = usize::try_from(end - u64::from(g.l2_offset))?;
+    ensure!(
+        len >= 12 + n * MIN_ROW && uniform <= 1,
+        "invalid ordered frame"
+    );
+    let info = if uniform == 1 {
+        let stride = (len - 12) / n;
+        ensure!(
+            stride < VARIABLE && stride * n == len - 12,
+            "invalid row stride"
+        );
+        stride
+    } else {
+        ensure!(len >= 12 + n * MIN_ROW + (n + 1) * 4, "short row directory");
+        VARIABLE | if len < VARIABLE { len } else { 0 }
+    };
+    g.frame_bytes.copy_from_slice(&info.to_le_bytes()[..3]);
+    Ok(())
+}
+
+fn layout(group: &Group) -> usize {
+    let [a, b, c] = group.frame_bytes;
+    u32::from_le_bytes([a, b, c, 0]) as usize
+}
+
+pub(super) fn frame_len(group: &Group) -> usize {
+    let info = layout(group);
+    if info < VARIABLE {
+        12 + info * usize::from(group.num_entries)
+    } else {
+        info - VARIABLE
+    }
+}
+
+pub(super) fn checksum(row: &[u8], base: u32, lane: usize) -> [u8; 4] {
+    (crc32fast::hash(row) ^ base ^ lane as u32).to_le_bytes()
+}
+
+fn bounds(data: &[u8], stride: usize, lane: usize) -> anyhow::Result<(usize, usize)> {
+    if stride != 0 {
+        return Ok((lane * stride, (lane + 1) * stride));
+    }
+    let pos = lane * 4;
+    let pair = data.get(pos..pos + 8).context("short row offsets")?;
+    Ok((
+        u32::from_le_bytes(pair[..4].try_into()?) as usize,
+        u32::from_le_bytes(pair[4..].try_into()?) as usize,
+    ))
+}
+
+fn parse<T>(
+    bytes: &[u8],
+    map: Option<&Bytes>,
+    base: u32,
+    lane: usize,
+    select: impl FnOnce(&[u8], u64) -> Option<T>,
+) -> anyhow::Result<Option<(T, Value)>> {
+    let (crc, mut row) = bytes.split_at_checked(4).context("short ordered row")?;
+    ensure!(
+        checksum(row, base, lane) == crc,
+        "ordered row checksum mismatch"
+    );
+    let result = parse_one(&mut row, map, select)?;
+    ensure!(row.is_empty(), "extra ordered row data");
+    Ok(result)
+}
+
+pub(super) fn decode<T>(
+    payload: &[u8],
+    map: Option<&Bytes>,
+    base: u32,
+    count: usize,
+    select: impl Fn(&[u8], u64) -> Option<T>,
+) -> anyhow::Result<Vec<(T, Value)>> {
+    let (head, data) = payload.split_at_checked(4).context("short ordered frame")?;
+    let stride = u32::from_le_bytes(head.try_into()?) as usize;
+    ensure!(stride < VARIABLE, "invalid row stride");
+    let mut next = if stride == 0 { (count + 1) * 4 } else { 0 };
+    let mut result = Vec::new();
+    for lane in 0..count {
+        let (start, end) = bounds(data, stride, lane)?;
+        ensure!(start == next, "noncontiguous ordered rows");
+        let row = data.get(start..end).context("invalid ordered row")?;
+        if let Some(item) = parse(row, map, base, lane, &select)? {
+            result.push(item);
+        }
+        next = end;
+    }
+    ensure!(next == data.len(), "extra ordered frame data");
+    Ok(result)
+}
+
+pub(super) fn get(
+    map: &Bytes,
+    ef: &EF,
+    groups: &[Group],
+    key: &Bytes,
+    hash: u64,
+    ordinal: u64,
+) -> anyhow::Result<Option<Value>> {
+    #[cfg(feature = "bench-metrics")]
+    crate::metrics::record(|m| m.runs += 1);
+    let end = ef.upper_bound_exact(combine(hash, ordinal));
+    let Some(i) = end.checked_sub(1) else {
+        return Ok(None);
+    };
+    #[cfg(feature = "bench-metrics")]
+    crate::metrics::record(|m| m.groups += 1);
+    let g = &groups[i];
+    let mut lanes = g.matching_lanes::<0xffff>(utils::fingerprint(hash, ordinal));
+    #[cfg(feature = "bench-metrics")]
+    if lanes != 0 {
+        crate::metrics::record(|m| m.reads += 1);
+    }
+    while lanes != 0 {
+        let lane = lanes.trailing_zeros() as usize / 2;
+        lanes &= lanes - 1;
+        let info = layout(g);
+        let data = map
+            .get(g.l2_offset as usize..)
+            .and_then(|s| s.get(12..))
+            .context("short ordered frame")?;
+        let stride = if info < VARIABLE { info } else { 0 };
+        let (start, end) = bounds(data, stride, lane)?;
+        if stride == 0 {
+            ensure!(
+                start >= (usize::from(g.num_entries) + 1) * 4
+                    && (info == VARIABLE || end <= info - VARIABLE - 12),
+                "invalid ordered offsets"
+            );
+        }
+        let row = data.get(start..end).context("bad ordered row range")?;
+        if let Some(((), v)) = parse(row, Some(map), g.l2_offset, lane, |k, o| {
+            (k == key.as_ref() && o == ordinal).then_some(())
+        })? {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}

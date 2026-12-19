@@ -55,6 +55,9 @@ pub enum Compression {
     Adaptive,
     /// No compression. Each block still has a length and CRC.
     Raw,
+    /// Scan-capable raw groups with a checksum per row (v5). A full
+    /// fingerprint index plus open_mmap enables direct lane reads.
+    RawRows,
 }
 
 /// Write policy for new immutable runs, including compaction outputs.

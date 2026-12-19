@@ -48,6 +48,9 @@ jobs:
           cargo bench --locked --features bench-lmdb --bench small -- --quick --writes
           cargo bench --locked --features bench-lmdb --bench small -- --quick --buckets --mixed
           cargo bench --locked --features bench-lmdb --bench small -- --quick --buckets --filters
+          cargo bench --locked --bench ordered -- --quick --mixed
+          cargo bench --locked --bench ordered -- --quick --scans
+          cargo bench --locked --features bench-metrics --bench ordered -- --quick --eight
       - name: Check the minimum supported Rust version
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update

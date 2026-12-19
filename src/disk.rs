@@ -28,6 +28,7 @@ pub struct DiskTable {
     data_file: Arc<std::fs::File>,
     mapped: Option<Bytes>,
     mixed: bool,
+    raw_rows: bool,
     points: Option<Arc<points::Points>>,
     buckets: Option<buckets::Buckets>,
     data_len: u64,
@@ -46,6 +47,7 @@ pub(crate) mod batch;
 mod buckets;
 mod points;
 mod residency;
+mod rows;
 use residency::{Index, Scratch};
 mod merge;
 
@@ -171,6 +173,7 @@ impl DiskTable {
                     data_file: self.data_file.clone(),
                     mapped: self.mapped.clone(),
                     mixed: self.mixed,
+                    raw_rows: self.raw_rows,
                     points: self.points.clone(),
                     buckets: None,
                     data_len: self.data_len,
@@ -261,7 +264,7 @@ impl DiskTable {
 
         // Read partition positions array
         ensure!(
-            matches!(footer.version, 2..=4) && footer.num_partitions > 0,
+            matches!(footer.version, 2..=5) && footer.num_partitions > 0,
             "unsupported index format"
         );
         let pos_offset = footer.partition_pos_offset as usize;
@@ -358,6 +361,7 @@ impl DiskTable {
                 l1_groups: Index::Full(Vec::new()),
                 mapped,
                 mixed: false,
+                raw_rows: false,
                 points: None,
                 buckets: Some(buckets),
                 data_file,
@@ -403,6 +407,7 @@ impl DiskTable {
             data_len,
             policy,
             level,
+            footer.version == 5,
         )?;
         let key_count = if &footer._padding[21..25] == b"KEY1" {
             let keys = u64::from_le_bytes(footer._padding[25..33].try_into()?);
@@ -428,6 +433,7 @@ impl DiskTable {
             mapped,
             buckets: None,
             mixed: footer.version == 3,
+            raw_rows: footer.version == 5,
             points,
             data_file,
             data_len,
@@ -620,7 +626,11 @@ async fn write_groups(
                     let Some(row) = rows.next().await? else { break };
                     row
                 };
-                let len = 14 + k.len() as u64 + v.size();
+                let len = if blocks.compression == crate::Compression::RawRows {
+                    rows::size(&k, &v) as u64
+                } else {
+                    14 + k.len() as u64 + v.size()
+                };
                 if !entries.is_empty() && bytes + len > blocks.target_bytes as u64 {
                     pending = Some(((h, k, o), v));
                     break;
@@ -638,7 +648,7 @@ async fn write_groups(
                 break;
             }
             let l2_offset = data_offset;
-            let size = encoder.write(data_writer, &entries, data_offset).await?;
+            let (size, uniform) = encoder.write(data_writer, &entries, data_offset).await?;
             data_offset = data_offset
                 .checked_add(size.try_into()?)
                 .context("table exceeds 32-bit offsets")?;
@@ -646,7 +656,7 @@ async fn write_groups(
                 l2_offset,
                 num_entries: entries.len() as u8,
                 fps,
-                frame_bytes: [0; 3],
+                frame_bytes: [uniform as u8, 0, 0],
             };
             group.write(index_writer).await?;
         }
@@ -737,12 +747,17 @@ impl Encoder {
         file: &mut BufWriter<File>,
         entries: &[(Bytes, u64, u64, Value)],
         offset: u32,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, bool)> {
         let buffer = &mut self.plain;
         buffer.clear();
 
-        for (key, hash, ordinal, value) in entries {
+        let direct = self.mode == crate::Compression::RawRows;
+        let uniform = direct && rows::directory(buffer, entries)?;
+        for (lane, (key, hash, ordinal, value)) in entries.iter().enumerate() {
             let start = buffer.len();
+            if direct {
+                buffer.extend_from_slice(&[0; 4]);
+            }
             // key_len: u16
             buffer.extend_from_slice(&(key.len() as u16).to_le_bytes());
             // key_bytes
@@ -771,6 +786,10 @@ impl Encoder {
                     buffer.extend_from_slice(bytes);
                 }
             }
+            if direct {
+                let crc = rows::checksum(&buffer[start + 4..], offset, lane);
+                buffer[start..start + 4].copy_from_slice(&crc);
+            }
             if let Some(points) = &mut self.points {
                 // Absolute position past the outer length, CRC and raw codec.
                 points.push(
@@ -785,11 +804,12 @@ impl Encoder {
         let compressed = &mut self.compressed;
         compressed.clear();
         use crate::Compression;
-        if self.mode != Compression::Raw {
+        if !direct && self.mode != Compression::Raw {
             compressed.try_reserve_exact(zstd::zstd_safe::compress_bound(buffer.len()))?;
             self.codec.compress_to_buffer(buffer, compressed)?;
         }
-        let raw = self.mode == Compression::Raw
+        let raw = direct
+            || self.mode == Compression::Raw
             || (self.mode == Compression::Adaptive
                 && compressed.len() > buffer.len() - buffer.len().div_ceil(8));
         let (codec, payload) = if raw {
@@ -798,7 +818,7 @@ impl Encoder {
             (ZSTD, &compressed[..])
         };
         let prefix = [codec];
-        let tag = if self.mode == Compression::Zstd {
+        let tag = if direct || self.mode == Compression::Zstd {
             &[][..]
         } else {
             &prefix[..]
@@ -818,7 +838,7 @@ impl Encoder {
             *buffer = Vec::new();
             *compressed = Vec::new();
         }
-        Ok(size)
+        Ok((size, uniform))
     }
 }
 
@@ -895,7 +915,7 @@ impl Group {
 
     /// Write takes a writer
     async fn write(&self, writer: &mut BufWriter<CheckedIndex>) -> anyhow::Result<u64> {
-        writer.write_all(&[0; 3]).await?;
+        writer.write_all(&self.frame_bytes).await?;
         writer
             .write_all(self.l2_offset.to_le_bytes().as_slice())
             .await?;
@@ -968,6 +988,8 @@ async fn write_footer(
     let footer = Footer {
         version: if point_only {
             4
+        } else if blocks.compression == crate::Compression::RawRows {
+            5
         } else if blocks.compression == crate::Compression::Zstd {
             2
         } else {
@@ -1121,6 +1143,7 @@ impl DiskTable {
 struct Frame {
     mapped: Option<Bytes>,
     mixed: bool,
+    raw_rows: bool,
     file: Arc<std::fs::File>,
     offset: u64,
     size: usize,
@@ -1134,8 +1157,13 @@ impl Frame {
             file: table.data_file.clone(),
             mapped: table.mapped.clone(),
             mixed: table.mixed,
+            raw_rows: table.raw_rows,
             offset: group.l2_offset.into(),
-            size: u32::from_le_bytes([a, b, c, 0]) as usize,
+            size: if table.raw_rows && matches!(table.l1_groups, Index::Full(_)) {
+                rows::frame_len(group)
+            } else {
+                u32::from_le_bytes([a, b, c, 0]) as usize
+            },
             data_len: table.data_len,
         }
     }
@@ -1234,6 +1262,18 @@ impl Frame {
         select: impl Fn(&[u8], u64) -> Option<T>,
     ) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
         let data = payload(frame)?;
+        if self.raw_rows {
+            return Ok((
+                rows::decode(
+                    data,
+                    self.mapped.as_ref(),
+                    self.offset as u32,
+                    count,
+                    select,
+                )?,
+                None,
+            ));
+        }
         let compressed = if self.mixed {
             match data.split_first() {
                 Some((&RAW, bytes)) => {
@@ -1412,13 +1452,33 @@ impl DiskTable {
         Some(index.get(map, key, hash, ordinal).map_err(Into::into))
     }
 
+    // This entry is only reached after the cross-run Bloom check. The
+    // single-run bypass above remains limited to the two hash layouts.
+    pub(crate) fn filtered_point(
+        &self,
+        key: &Bytes,
+        hash: u64,
+        ordinal: u64,
+    ) -> Option<GravelResult<Option<Value>>> {
+        if self.raw_rows
+            && let Index::Full(parts) = &self.l1_groups
+            && let Some(map) = &self.mapped
+        {
+            let p = utils::partition_from_hash(hash, self.num_partitions) as usize;
+            return Some(
+                rows::get(map, &self.l0_efs[p], &parts[p], key, hash, ordinal).map_err(Into::into),
+            );
+        }
+        self.point(key, hash, ordinal)
+    }
+
     pub(crate) async fn lookup(
         &self,
         key: &Bytes,
         key_hash: u64,
         ordinal: u64,
     ) -> GravelResult<Option<Value>> {
-        if let Some(found) = self.point(key, key_hash, ordinal) {
+        if let Some(found) = self.filtered_point(key, key_hash, ordinal) {
             return found;
         }
         // Compute partition and hash

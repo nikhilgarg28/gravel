@@ -45,7 +45,7 @@ impl<'a> Merge<'a> {
                 let Some(group) = buckets.group(self.partition, src.group) else {
                     return Ok(());
                 };
-                for lane in 0..group.num_entries as usize {
+                for lane in 0..group.count() as usize {
                     let map = src.table.mapped.as_ref().context("missing bucket data")?;
                     let (key, value) = buckets::row(map, group, lane)?;
                     src.rows

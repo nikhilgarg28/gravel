@@ -49,7 +49,7 @@ impl Index {
         data_len: u64,
         policy: IndexResidency,
         level: u8,
-        raw_rows: bool,
+        version: u8,
     ) -> anyhow::Result<(Self, u64)> {
         let mut index = match policy {
             IndexResidency::Offsets { min_level } if level >= min_level => {
@@ -92,10 +92,12 @@ impl Index {
                 }
                 for bytes in raw.chunks_exact(GROUP_BYTES).rev() {
                     let mut group = Group::read_sync(&mut Cursor::new(bytes))?;
-                    ensure!((1..=28).contains(&group.num_entries), "invalid group size");
-                    rows += u64::from(group.num_entries);
+                    ensure!((1..=28).contains(&group.count()), "invalid group size");
+                    rows += u64::from(group.count());
                     group.frame_bytes = frame_size(group.l2_offset, end)?;
-                    if raw_rows && matches!(index, Self::Full(_)) {
+                    if version == 7 {
+                        compact::install(&mut group, bytes[..3].try_into()?, end)?;
+                    } else if version == 5 && matches!(index, Self::Full(_)) {
                         rows::set_layout(&mut group, bytes[0], end)?;
                     }
                     end = group.l2_offset.into();
@@ -103,14 +105,14 @@ impl Index {
                         Self::Full(_) => groups.push(group),
                         Self::Offsets(_) => {
                             if offsets.positions.is_empty() {
-                                offsets.last_count = group.num_entries;
-                            } else if group.num_entries != 28 && offsets.counts.is_empty() {
+                                offsets.last_count = group.count();
+                            } else if group.count() != 28 && offsets.counts.is_empty() {
                                 offsets.counts = Vec::with_capacity(count);
                                 offsets.counts.resize(offsets.positions.len(), 28);
                                 offsets.counts[0] = offsets.last_count;
                             }
                             if !offsets.counts.is_empty() {
-                                offsets.counts.push(group.num_entries);
+                                offsets.counts.push(group.count());
                             }
                             offsets.positions.push(group.l2_offset);
                         }
@@ -152,9 +154,9 @@ impl Index {
             let counts = if groups
                 .iter()
                 .take(groups.len().saturating_sub(1))
-                .any(|g| g.num_entries != 28)
+                .any(|g| g.count() != 28)
             {
-                groups.iter().map(|g| g.num_entries).collect()
+                groups.iter().map(|g| g.count()).collect()
             } else {
                 Vec::new()
             };
@@ -162,7 +164,7 @@ impl Index {
                 positions: groups.iter().map(|g| g.l2_offset).collect(),
                 end,
                 counts,
-                last_count: groups.last().map_or(0, |g| g.num_entries),
+                last_count: groups.last().map_or(0, |g| g.count()),
             });
             if let Some(first) = groups.first() {
                 end = first.l2_offset.into();
@@ -215,7 +217,7 @@ impl Index {
                 (
                     Group {
                         l2_offset: offsets.positions[i],
-                        num_entries: if !offsets.counts.is_empty() {
+                        count_and_layout: if !offsets.counts.is_empty() {
                             offsets.counts[i]
                         } else if next.is_some() {
                             28

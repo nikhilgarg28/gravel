@@ -49,7 +49,7 @@ pub(super) fn enqueue(
                 jobs.push(Job {
                     id,
                     frame: Frame::new(table, group),
-                    count: group.num_entries as usize,
+                    count: group.count() as usize,
                     capacity,
                     probes: vec![probe],
                 });

@@ -12,7 +12,8 @@ pub(crate) fn incarnation() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Row positions are recorded while validating a cache fill. Only resident
+/// v2/v3 row positions are recorded while validating a cache fill.
+/// v7 retains a checked payload with its own directory and leaves starts unused. Only resident
 /// groups pay for this directory. There is no change to the persisted index.
 pub(crate) struct Block {
     pub data: Bytes,

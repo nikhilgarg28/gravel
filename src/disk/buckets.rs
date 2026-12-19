@@ -73,7 +73,7 @@ impl Buckets {
                 for bytes in chunk.chunks_exact(64) {
                     let mut g = Group::read_sync(&mut Cursor::new(bytes))?;
                     g.frame_bytes.copy_from_slice(&bytes[..3]);
-                    let rows = u64::from(g.num_entries);
+                    let rows = u64::from(g.count());
                     let stride = u64::from(meta(&g) & (MORE - 1));
                     let start = u64::from(g.l2_offset);
                     ensure!(

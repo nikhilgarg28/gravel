@@ -45,6 +45,7 @@ pub(crate) enum Build<'a> {
 pub(crate) mod batch;
 mod buckets;
 mod columns;
+mod compact;
 mod crc;
 mod points;
 mod residency;
@@ -265,7 +266,7 @@ impl DiskTable {
 
         // Read partition positions array
         ensure!(
-            matches!(footer.version, 2..=6) && footer.num_partitions > 0,
+            matches!(footer.version, 2..=7) && footer.num_partitions > 0,
             "unsupported index format"
         );
         let pos_offset = footer.partition_pos_offset as usize;
@@ -407,7 +408,7 @@ impl DiskTable {
             data_len,
             policy,
             level,
-            footer.version == 5,
+            footer.version,
         )?;
         let key_count = if &footer._padding[21..25] == b"KEY1" {
             let keys = u64::from_le_bytes(footer._padding[25..33].try_into()?);
@@ -625,12 +626,7 @@ async fn write_groups(
                     let Some(row) = rows.next().await? else { break };
                     row
                 };
-                let len = if matches!(
-                    blocks.compression,
-                    crate::Compression::RawRows
-                        | crate::Compression::Columns
-                        | crate::Compression::Hybrid
-                ) {
+                let len = if blocks.compression.version() >= 5 {
                     rows::size(&k, &v) as u64
                 } else {
                     14 + k.len() as u64 + v.size()
@@ -652,15 +648,15 @@ async fn write_groups(
                 break;
             }
             let l2_offset = data_offset;
-            let (size, uniform) = encoder.write(data_writer, &entries, data_offset).await?;
+            let (size, layout) = encoder.write(data_writer, &entries, data_offset).await?;
             data_offset = data_offset
                 .checked_add(size.try_into()?)
                 .context("table exceeds 32-bit offsets")?;
             let group = Group {
                 l2_offset,
-                num_entries: entries.len() as u8,
+                count_and_layout: entries.len() as u8,
                 fps,
-                frame_bytes: [uniform as u8, 0, 0],
+                frame_bytes: layout,
             };
             group.write(index_writer).await?;
         }
@@ -751,7 +747,7 @@ impl Encoder {
         file: &mut BufWriter<File>,
         entries: &[(Bytes, u64, u64, Value)],
         offset: u32,
-    ) -> anyhow::Result<(u64, bool)> {
+    ) -> anyhow::Result<(u64, [u8; 3])> {
         let buffer = &mut self.plain;
         buffer.clear();
 
@@ -762,9 +758,15 @@ impl Encoder {
             if buffer.capacity() > REUSE_LIMIT {
                 *buffer = Vec::new();
             }
-            return Ok((size, false));
+            return Ok((size, [0; 3]));
         }
-        let direct = self.mode == Compression::RawRows;
+        if self.mode == Compression::RawRows
+            && let Some(layout) = compact::encode(buffer, entries, offset)?
+        {
+            let size = write_frame(file, compact::prefix(layout), buffer).await?;
+            return Ok((size, layout));
+        }
+        let direct = matches!(self.mode.version(), 5 | 7);
         let uniform = direct && rows::directory(buffer, entries)?;
         for (lane, (key, hash, ordinal, value)) in entries.iter().enumerate() {
             let start = buffer.len();
@@ -840,7 +842,7 @@ impl Encoder {
             *buffer = Vec::new();
             *compressed = Vec::new();
         }
-        Ok((size, uniform))
+        Ok((size, [uniform as u8, 0, 0]))
     }
 }
 
@@ -871,7 +873,7 @@ const _: () = assert!(std::mem::size_of::<Group>() == 64, "Group must be 64 byte
 #[repr(C, align(64))]
 struct Group {
     l2_offset: u32,
-    num_entries: u8,
+    count_and_layout: u8,
     frame_bytes: [u8; 3],
     fps: [u16; 28],
 }
@@ -902,10 +904,10 @@ impl Group {
                 compare(0) | (compare(8) << 16) | (compare(16) << 32) | (compare(20) << 40)
             };
             // Two bits per lane. A real zero fingerprint must never match padding.
-            matches & ((1u64 << (2 * self.num_entries)) - 1) & 0x5555_5555_5555_5555
+            matches & ((1u64 << (2 * self.count())) - 1) & 0x5555_5555_5555_5555
         }
         #[cfg(not(target_arch = "x86_64"))]
-        self.fps[..self.num_entries as usize]
+        self.fps[..self.count() as usize]
             .iter()
             .enumerate()
             .fold(0, |bits, (i, fp)| {
@@ -929,7 +931,7 @@ impl Group {
 
     #[cfg(test)]
     fn contains_scalar<const MASK: u16>(&self, needle: u16) -> bool {
-        self.fps[..usize::from(self.num_entries)]
+        self.fps[..usize::from(self.count())]
             .iter()
             .any(|&fp| (fp & MASK) == (needle & MASK))
     }
@@ -940,7 +942,7 @@ impl Group {
         writer
             .write_all(self.l2_offset.to_le_bytes().as_slice())
             .await?;
-        writer.write_all(&self.num_entries.to_le_bytes()).await?;
+        writer.write_all(&self.count().to_le_bytes()).await?;
         for i in 0..28 {
             writer
                 .write_all(self.fps[i].to_le_bytes().as_slice())
@@ -959,10 +961,11 @@ impl Group {
             data[1] = buf[9 + i * 2];
             fps[i] = u16::from_le_bytes(data);
         }
+        ensure!(buf[7] <= 28, "invalid group count");
         Ok(Self {
             frame_bytes: [0; 3],
             l2_offset: u32::from_le_bytes(buf[3..7].try_into().unwrap()),
-            num_entries: buf[7],
+            count_and_layout: buf[7],
             fps,
         })
     }
@@ -1009,17 +1012,8 @@ async fn write_footer(
     let footer = Footer {
         version: if point_only {
             4
-        } else if matches!(
-            blocks.compression,
-            crate::Compression::Columns | crate::Compression::Hybrid
-        ) {
-            6
-        } else if blocks.compression == crate::Compression::RawRows {
-            5
-        } else if blocks.compression == crate::Compression::Zstd {
-            2
         } else {
-            3
+            blocks.compression.version()
         },
         num_partitions: num_partitions as u16,
         partition_pos_offset: offset,
@@ -1108,13 +1102,18 @@ impl DiskTable {
     ) -> anyhow::Result<Vec<(u64, Value)>> {
         let cache_key = (self.incarnation, group.l2_offset);
         let (capacity, hit) = crate::block_cache::lookup(cache_key, |block| {
-            parse_rows(
-                &block.data,
-                Some(&block.data),
-                None,
-                group.num_entries as usize,
-                |k, o| (k == key.as_ref() && (min..=max).contains(&o)).then_some(o),
-            )
+            let select = |k: &[u8], o| (k == key.as_ref() && (min..=max).contains(&o)).then_some(o);
+            if self.version == 7 {
+                block.ordered(group, select)
+            } else {
+                parse_rows(
+                    &block.data,
+                    Some(&block.data),
+                    None,
+                    group.count() as usize,
+                    select,
+                )
+            }
         });
         if let Some(rows) = hit {
             return rows;
@@ -1150,7 +1149,7 @@ impl DiskTable {
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.reads += 1);
         let frame = Frame::new(self, group);
-        let count = group.num_entries as usize;
+        let count = group.count() as usize;
         if frame.mapped.is_some() || crate::IoBackend::current() == crate::IoBackend::Inline {
             return frame.read(|bytes| frame.decode(bytes, count, capacity, select));
         }
@@ -1183,8 +1182,8 @@ impl Frame {
             mapped: table.mapped.clone(),
             version: table.version,
             offset: group.l2_offset.into(),
-            size: if table.version == 5 && matches!(table.l1_groups, Index::Full(_)) {
-                rows::frame_len(group)
+            size: if matches!(table.version, 5 | 7) && matches!(table.l1_groups, Index::Full(_)) {
+                compact::frame_len(group)
             } else {
                 u32::from_le_bytes([a, b, c, 0]) as usize
             },
@@ -1286,6 +1285,31 @@ impl Frame {
         select: impl Fn(&[u8], u64) -> Option<T>,
     ) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
         let data = payload(frame)?;
+        if self.version == 7 {
+            // Non-mapped readers may opt into the worker cache. Keep the
+            // checked payload intact so hits and scans share its slices.
+            if self.mapped.is_none() && data.len() <= capacity {
+                let data = Bytes::copy_from_slice(data);
+                let rows = compact::decode(&data, Some(&data), count, self.offset as u32, select)?;
+                return Ok((
+                    rows,
+                    Some(Block {
+                        data,
+                        starts: [0; 28],
+                    }),
+                ));
+            }
+            return Ok((
+                compact::decode(
+                    data,
+                    self.mapped.as_ref(),
+                    count,
+                    self.offset as u32,
+                    select,
+                )?,
+                None,
+            ));
+        }
         if self.version == 6 {
             return Ok((
                 columns::decode(
@@ -1412,6 +1436,20 @@ fn parse_one<T>(
 }
 
 impl Block {
+    fn ordered<T>(
+        &self,
+        group: &Group,
+        select: impl Fn(&[u8], u64) -> Option<T>,
+    ) -> anyhow::Result<Vec<(T, Value)>> {
+        compact::decode(
+            &self.data,
+            Some(&self.data),
+            group.count() as usize,
+            group.l2_offset,
+            select,
+        )
+    }
+
     fn point(&self, mut lanes: u64, key: &[u8], ordinal: u64) -> anyhow::Result<Option<Value>> {
         // Fingerprints can collide. Check every matching lane against the
         // complete key and ordinal using the same parser as the cache fill.
@@ -1485,7 +1523,7 @@ impl DiskTable {
     /// Outer None requests ordinary lookup for another layout. Inner
     /// None rules out this run with no data access.
     pub(crate) fn row_probe(&self, hash: u64, ordinal: u64) -> Option<Option<Probe<'_>>> {
-        if !matches!(self.version, 5 | 6) {
+        if !matches!(self.version, 5..=7) {
             return None;
         }
         let Index::Full(parts) = &self.l1_groups else {
@@ -1513,7 +1551,7 @@ impl DiskTable {
     ) -> Option<GravelResult<Option<Value>>> {
         if let Some(probe) = self.row_probe(hash, ordinal) {
             return Some(match probe {
-                Some(hit) => hit.read(key, ordinal).map_err(Into::into),
+                Some(hit) => hit.read_one(key, ordinal).map_err(Into::into),
                 None => Ok(None),
             });
         }
@@ -1564,7 +1602,7 @@ impl DiskTable {
             #[cfg(feature = "bench-metrics")]
             crate::metrics::record(|m| m.groups += 1);
             let lanes = if matches!(self.l1_groups, Index::Offsets(_)) {
-                ((1u64 << (2 * group.num_entries)) - 1) & 0x5555_5555_5555_5555
+                ((1u64 << (2 * group.count())) - 1) & 0x5555_5555_5555_5555
             } else {
                 group.matching_lanes::<0xffff>(fp)
             };
@@ -1573,7 +1611,16 @@ impl DiskTable {
             }
             let (capacity, hit) =
                 crate::block_cache::lookup((self.incarnation, group.l2_offset), |block| {
-                    block.point(lanes, key, ordinal)
+                    if self.version == 7 {
+                        Ok(block
+                            .ordered(&group, |k, o| {
+                                (k == key.as_ref() && o == ordinal).then_some(())
+                            })?
+                            .pop()
+                            .map(|(_, v)| v))
+                    } else {
+                        block.point(lanes, key, ordinal)
+                    }
                 });
             let value = if let Some(row) = hit {
                 row?
@@ -1700,7 +1747,7 @@ mod tests {
         assert_eq!(std::mem::align_of::<Group>(), 64);
         for n in 0..=28 {
             let mut group = Group {
-                num_entries: n,
+                count_and_layout: n,
                 l2_offset: 0,
                 frame_bytes: [0; 3],
                 fps: [0; 28],
@@ -1734,7 +1781,7 @@ mod tests {
     #[test]
     fn cached_lanes_check_colliding_keys_ordinals_and_tombstones() {
         let group = Group {
-            num_entries: 28,
+            count_and_layout: 28,
             l2_offset: 0,
             frame_bytes: [0; 3],
             fps: [17; 28],
@@ -1791,7 +1838,7 @@ mod tests {
     fn short_scans_filter_on_both_bytes_including_the_last_ordinal() {
         let hash = utils::hash(b"sparse");
         let mut group = Group {
-            num_entries: 1,
+            count_and_layout: 1,
             l2_offset: 0,
             frame_bytes: [0; 3],
             fps: [0; 28],

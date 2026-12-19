@@ -229,7 +229,7 @@ pub(super) fn get(
     key: &Bytes,
     ord: u64,
 ) -> anyhow::Result<Option<Value>> {
-    let n = usize::from(g.num_entries);
+    let n = usize::from(g.count());
     let (meta, body) = sections(payload(map, g)?, n, g.l2_offset)?;
     if let Some(fast) = Simple::parse(meta, n)? {
         return fast.lookup(body, map, lanes, key, ord);
@@ -254,7 +254,13 @@ fn payload<'a>(map: &'a Bytes, g: &Group) -> anyhow::Result<&'a [u8]> {
         }),
         "invalid column length"
     );
-    data.get(..len).context("short column data")
+    let data = data.get(..len).context("short column data")?;
+    if g.layout() == compact::Layout::Columns {
+        return data
+            .strip_prefix(&compact::COLUMNS)
+            .context("bad split tag");
+    }
+    Ok(data)
 }
 
 fn lookup(

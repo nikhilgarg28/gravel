@@ -1,0 +1,171 @@
+//! Identical owned-result traces inside one owner and across its queue.
+use anyhow::Result;
+use bytes::Bytes;
+use gravel::{Compression, DBOptions, IoBackend, ShardOptions, ShardedDB, Table, WriteBatch};
+use lmdb::{Environment, Transaction, WriteFlags};
+use std::time::Instant;
+use xxhash_rust::xxh3::xxh3_64;
+
+fn hash(i: u64) -> u64 {
+    xxh3_64(&i.to_le_bytes())
+}
+fn key(i: usize) -> Bytes {
+    let mut k = [0; 32];
+    for (j, p) in k.chunks_exact_mut(8).enumerate() {
+        p.copy_from_slice(&hash(4 * i as u64 + j as u64).to_le_bytes());
+    }
+    Bytes::copy_from_slice(&k)
+}
+fn value(i: usize, size: usize) -> Bytes {
+    let mut v = vec![0; size];
+    for (j, p) in v.chunks_exact_mut(8).enumerate() {
+        p.copy_from_slice(&hash(((i as u64) << 20) + j as u64).to_le_bytes());
+    }
+    v.into()
+}
+
+async fn open(opts: ShardOptions) -> Result<ShardedDB> {
+    // SAFETY: a private temporary directory owned exclusively by Gravel.
+    unsafe { ShardedDB::open_mmap(opts).await }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let quick = flag("--quick") || flag("--test");
+    let size = if flag("--64") { 64 } else { 256 };
+    let n = if quick {
+        4096
+    } else if size == 64 {
+        3 << 20
+    } else {
+        1280 << 10
+    };
+    let queries = if quick { 1024 } else { 65536 };
+    let trials = if quick { 1 } else { 7 };
+    let dir = tempfile::tempdir()?;
+    let mut opts = ShardOptions::new(DBOptions::new(dir.path().join("gravel"), 4, 1 << 30, 64), 1);
+    opts.io = IoBackend::Positional;
+    opts.shards = 1;
+    opts.db.blocks.compression = Compression::Raw;
+    opts.db.wal_fsync_interval_ms = None;
+    if flag("--tiny") {
+        opts.db.blocks.target_bytes = 1;
+    }
+    let lm_path = dir.path().join("lmdb");
+    std::fs::create_dir(&lm_path)?;
+    let env = Environment::new()
+        .set_map_size(2usize << 30)
+        .open(&lm_path)?;
+    let handle = env.open_db(None)?;
+    let db = open(opts.clone()).await?;
+    let mut writes = 0;
+    for start in (0..n).step_by(8192) {
+        let mut b = WriteBatch::new();
+        {
+            let mut txn = env.begin_rw_txn()?;
+            for i in start..n.min(start + 8192) {
+                let k = key(i);
+                let v = value(i, size);
+                txn.put(handle, &k, &v, WriteFlags::empty())?;
+                b.set(k, 0, v, None);
+            }
+            txn.commit()?;
+        }
+        let t = Instant::now();
+        db.update(b).await?;
+        writes += t.elapsed().as_nanos();
+    }
+    assert!(db.run_stats(0).await?.is_empty());
+    let t = Instant::now();
+    db.flush().await?;
+    let flush = t.elapsed().as_nanos();
+    let runs = db.run_stats(0).await?;
+    assert_eq!(runs.len(), 1);
+    let file = runs[0].file_bytes;
+    db.close().await?;
+    let t = Instant::now();
+    let db = open(opts).await?;
+    let reopen = t.elapsed().as_nanos();
+    let client = db.shard(0)?;
+    println!(
+        "value_bytes,rows,run_bytes,updates_ns,flush_ns,reopen_ns,trial,path,width,keys,elapsed_ns,keys_s"
+    );
+    let mut paths = vec![
+        ("owner_inner", queries),
+        ("lmdb_inner", queries),
+        ("owner", 64),
+        ("lmdb", 64),
+        ("gather", 64),
+        ("owner", 512),
+        ("lmdb", 512),
+    ];
+    if flag("--profile") {
+        paths.truncate(1);
+    }
+    for trial in 0..=trials {
+        let ids: Vec<_> = (0..queries)
+            .map(|i| hash((i + trial * queries) as u64) as usize % n)
+            .collect();
+        let keys: Vec<_> = ids.iter().map(|&i| key(i)).collect();
+        let expected: Vec<_> = ids.iter().map(|&i| xxh3_64(&value(i, size))).collect();
+        for &(path, width) in &paths {
+            let mut elapsed = 0;
+            for (batch, want) in keys.chunks_exact(width).zip(expected.chunks_exact(width)) {
+                let start = Instant::now();
+                let values: Vec<Option<Bytes>> = match path {
+                    "owner_inner" | "owner" => {
+                        let points = batch.to_vec();
+                        let (ns, rows) = client
+                            .read_on_owner(async move |reader| {
+                                let t = Instant::now();
+                                let mut rows = Vec::with_capacity(points.len());
+                                for k in &points {
+                                    rows.push(reader.get(k, 0).await?);
+                                }
+                                Ok((t.elapsed().as_nanos(), rows))
+                            })
+                            .await?;
+                        elapsed += if path == "owner_inner" {
+                            ns
+                        } else {
+                            start.elapsed().as_nanos()
+                        };
+                        rows
+                    }
+                    "gather" => {
+                        let points: Vec<_> = batch.iter().map(|k| (k.clone(), 0)).collect();
+                        let t = Instant::now();
+                        let rows = db.get_many(&points).await?;
+                        elapsed += t.elapsed().as_nanos();
+                        rows
+                    }
+                    _ => {
+                        let txn = env.begin_ro_txn()?;
+                        let mut rows = Vec::with_capacity(width);
+                        for k in batch {
+                            rows.push(Some(Bytes::copy_from_slice(txn.get(handle, k)?)));
+                        }
+                        drop(txn);
+                        elapsed += start.elapsed().as_nanos();
+                        rows
+                    }
+                };
+                assert_eq!(values.len(), want.len());
+                for (v, w) in values.iter().zip(want) {
+                    assert_eq!(xxh3_64(v.as_ref().unwrap()), *w);
+                }
+            }
+            if trial > 0 {
+                let rate = queries as u128 * 1_000_000_000 / elapsed;
+                println!(
+                    "{size},{n},{file},{writes},{flush},{reopen},{trial},{path},{width},{queries},{elapsed},{rate}"
+                );
+            }
+        }
+        paths.rotate_left(1);
+    }
+    db.close().await?;
+    Ok(())
+}

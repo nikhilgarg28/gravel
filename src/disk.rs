@@ -38,6 +38,7 @@ pub(crate) enum Build<'a> {
     },
 }
 
+pub(crate) mod batch;
 mod residency;
 use residency::{Index, Scratch};
 mod merge;
@@ -904,43 +905,68 @@ impl DiskTable {
     ) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.reads += 1);
-        let file = self.data_file.clone();
-        let offset = u64::from(group.l2_offset);
-        let data_len = self.data_len;
+        let frame = Frame::new(self, group);
         let count = group.num_entries as usize;
-        let [a, b, c] = group.frame_bytes;
-        let size = u32::from_le_bytes([a, b, c, 0]) as usize;
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
-        if size != 0 && crate::IoBackend::current() == crate::IoBackend::IoUring {
-            let frame = crate::io_backend::ring_read(&file, offset, size).await?;
-            return decode(&frame, count, capacity, select);
+        if frame.size != 0 && crate::IoBackend::current() == crate::IoBackend::IoUring {
+            let bytes = frame.ring().await?;
+            return decode(&bytes, count, capacity, select);
         }
         tokio::task::spawn_blocking(move || {
-            let size = if size == 0 {
-                // Rare oversized frames cannot fit the inline length.
-                let mut header = [0; 4];
-                read_at(&file, &mut header, offset)?;
-                let len = u32::from_le_bytes(header) as u64 + 8;
-                ensure!(offset + len <= data_len, "invalid group length");
-                usize::try_from(len)?
-            } else {
-                size
-            };
-            FRAME.with(|cell| {
-                let mut frame = cell.borrow_mut();
-                if size > REUSE_LIMIT {
-                    let mut large = vec![0; size];
-                    read_at(&file, &mut large, offset)?;
-                    return decode(&large, count, capacity, select);
-                }
-                if frame.len() < size {
-                    frame.resize(size, 0);
-                }
-                read_at(&file, &mut frame[..size], offset)?;
-                decode(&frame[..size], count, capacity, select)
-            })
+            frame.read(|bytes| decode(bytes, count, capacity, select))
         })
         .await?
+    }
+}
+
+struct Frame {
+    file: Arc<std::fs::File>,
+    offset: u64,
+    size: usize,
+    data_len: u64,
+}
+
+impl Frame {
+    fn new(table: &DiskTable, group: &Group) -> Self {
+        let [a, b, c] = group.frame_bytes;
+        Self {
+            file: table.data_file.clone(),
+            offset: group.l2_offset.into(),
+            size: u32::from_le_bytes([a, b, c, 0]) as usize,
+            data_len: table.data_len,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    async fn ring(&self) -> anyhow::Result<Vec<u8>> {
+        crate::io_backend::ring_read(&self.file, self.offset, self.size).await
+    }
+
+    fn read<T>(&self, decode_frame: impl FnOnce(&[u8]) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let (file, offset, size, data_len) = (&self.file, self.offset, self.size, self.data_len);
+        let size = if size == 0 {
+            // Rare oversized frames cannot fit the inline length.
+            let mut header = [0; 4];
+            read_at(file, &mut header, offset)?;
+            let len = u32::from_le_bytes(header) as u64 + 8;
+            ensure!(offset + len <= data_len, "invalid group length");
+            usize::try_from(len)?
+        } else {
+            size
+        };
+        FRAME.with(|cell| {
+            let mut frame = cell.borrow_mut();
+            if size > REUSE_LIMIT {
+                let mut large = vec![0; size];
+                read_at(file, &mut large, offset)?;
+                return decode_frame(&large);
+            }
+            if frame.len() < size {
+                frame.resize(size, 0);
+            }
+            read_at(file, &mut frame[..size], offset)?;
+            decode_frame(&frame[..size])
+        })
     }
 }
 
@@ -1171,10 +1197,14 @@ impl DiskTable {
             } else {
                 #[cfg(feature = "bench-metrics")]
                 crate::metrics::observe(self.id, |m| m.reads += 1);
-                self.load_group(&group, key, ordinal, ordinal, capacity)
-                    .await?
-                    .pop()
-                    .map(|(_, v)| v)
+                if let Some(reply) = batch::enqueue(self, &group, key, ordinal, capacity) {
+                    reply.await.context("batch read cancelled")?
+                } else {
+                    self.load_group(&group, key, ordinal, ordinal, capacity)
+                        .await?
+                        .pop()
+                        .map(|(_, v)| v)
+                }
             };
             if value.is_some() {
                 return Ok(value);

@@ -146,7 +146,16 @@ async fn explicit_io_backend_never_silently_falls_back() {
     let db = ShardedDB::open(opts.clone()).await.unwrap();
     assert_eq!(db.io_backends(), &[IoBackend::Positional]);
     let key = Bytes::from("backend");
-    db.update(put(key.clone(), 0)).await.unwrap();
+    let mut values = WriteBatch::new();
+    for i in 0..560u64 {
+        values.set(
+            key.clone(),
+            i,
+            Bytes::copy_from_slice(&i.to_le_bytes()),
+            None,
+        );
+    }
+    db.update(values).await.unwrap();
     db.close().await.unwrap();
     opts.io = IoBackend::IoUring;
     let result = ShardedDB::open(opts).await;
@@ -155,8 +164,13 @@ async fn explicit_io_backend_never_silently_falls_back() {
         let db = result.unwrap();
         assert_eq!(db.io_backends(), &[IoBackend::IoUring]);
         assert_eq!(db.get(&key, 0).await.unwrap().unwrap(), &[0u8; 8][..]);
+        let points: Vec<_> = (0..64).map(|i| (key.clone(), (i % 20) * 28)).collect();
+        let got = db.get_many(&points).await.unwrap();
+        for ((_, i), v) in points.iter().zip(got) {
+            assert_eq!(v.unwrap(), i.to_le_bytes().as_slice());
+        }
         db.close().await.unwrap();
-        eprintln!("verified io_uring block read");
+        eprintln!("verified io_uring block read and batched reads");
         return;
     }
     let err = result.err().expect("strict ring mode should fail");
@@ -402,4 +416,55 @@ async fn default_layout_keeps_runs_local_to_active_shards() {
         );
     }
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn batches_resolve_newer_markers_and_older_blocks_across_windows() {
+    use gravel::{IndexResidency, IoBackend};
+    for policy in [
+        IndexResidency::Bottommost,
+        IndexResidency::Offsets { min_level: 0 },
+        IndexResidency::Paged { min_level: 0 },
+    ] {
+        let dir = TempDir::new().unwrap();
+        let mut opts = options(&dir);
+        opts.workers = 1;
+        opts.shards = 1;
+        opts.db.index_residency = policy;
+        opts.db.blocks.target_bytes = 256;
+        opts.db.max_memtable_size = 1 << 20;
+        opts.io = IoBackend::Positional;
+        opts.decoded_cache_bytes = 16 << 10;
+        let db = ShardedDB::open(opts).await.unwrap();
+        let key = Bytes::from("ordinals");
+        let mut old = WriteBatch::new();
+        let mut newer = WriteBatch::new();
+        for i in 0..256u64 {
+            old.set(key.clone(), i, Bytes::from(vec![i as u8; 100]), None);
+            match i % 4 {
+                0 => newer.delete(key.clone(), i),
+                1 => newer.set(key.clone(), i, "new".into(), None),
+                2 => newer.set(key.clone(), i, "expired".into(), Some(0)),
+                _ => {}
+            }
+        }
+        for batch in [old, newer] {
+            db.update(batch).await.unwrap();
+            db.flush().await.unwrap();
+        }
+        let points: Vec<_> = (0..512).map(|j| (key.clone(), j * 67 % 263)).collect();
+        for _ in 0..2 {
+            let values = db.get_many(&points).await.unwrap();
+            assert_eq!(values.len(), points.len());
+            for ((_, i), actual) in points.iter().zip(values) {
+                let expected = match i % 4 {
+                    1 if *i < 256 => Some(Bytes::from("new")),
+                    3 if *i < 256 => Some(Bytes::from(vec![*i as u8; 100])),
+                    _ => None,
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+        db.close().await.unwrap();
+    }
 }

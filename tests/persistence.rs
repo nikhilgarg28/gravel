@@ -368,7 +368,8 @@ async fn linked_and_unlinked_reads_match_across_band_boundaries() {
 #[tokio::test]
 async fn legacy_v2_without_a_filter_is_always_considered() {
     let dir = TempDir::new().unwrap();
-    let opts = options(&dir);
+    let mut opts = options(&dir);
+    opts.blocks.compression = gravel::Compression::Zstd;
     let db = DB::open(opts.clone()).await.unwrap();
     db.update(batch("old", "value")).await.unwrap();
     db.flush().await.unwrap();

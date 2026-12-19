@@ -1,8 +1,9 @@
-//! v5 ordered raw groups. The index remains one 64-byte line per 28
+//! v5 ordered groups and the ordinary row fallback for v7. The index remains one 64-byte line per 28
 //! fingerprints. A full resident group also describes how to find a
 //! matching lane in the mapping. Scans, merges and ordinary file reads
 //! use the checked frame, independently of the index residency policy.
 use super::*;
+use compact::Layout;
 
 const VARIABLE: usize = 1 << 23;
 const MIN_ROW: usize = 4 + 2 + 8 + 4 + 1 + 4;
@@ -45,7 +46,7 @@ pub(super) fn directory(
 // At open derive the stride from checked frame boundaries, so the point
 // path can jump straight to a fixed row without fetching a data header.
 pub(super) fn set_layout(g: &mut Group, uniform: u8, end: u64) -> anyhow::Result<()> {
-    let n = usize::from(g.num_entries);
+    let n = usize::from(g.count());
     let len = usize::try_from(end - u64::from(g.l2_offset))?;
     ensure!(
         len >= 12 + n * MIN_ROW && uniform <= 1,
@@ -74,7 +75,7 @@ fn layout(group: &Group) -> usize {
 pub(super) fn frame_len(group: &Group) -> usize {
     let info = layout(group);
     if info < VARIABLE {
-        12 + info * usize::from(group.num_entries)
+        12 + info * usize::from(group.count())
     } else {
         info - VARIABLE
     }
@@ -179,7 +180,7 @@ pub(super) fn probe<'a>(
 }
 
 impl Probe<'_> {
-    /// Hint the first matching row, its offset pair or v6 metadata.
+    /// Hint the first matching row, its offset pair or column metadata.
     /// Never dereference an unchecked on-disk address.
     #[inline]
     pub(crate) fn prefetch(self) {
@@ -196,7 +197,12 @@ impl Probe<'_> {
                     unsafe { _mm_prefetch(byte as *const u8 as *const i8, _MM_HINT_T0) };
                 }
             };
-            if self.columns {
+            if matches!(self.group.layout(), Layout::Fixed | Layout::Variable) {
+                hint(compact::hint(self.group, lane));
+                if self.group.layout() == Layout::Variable {
+                    compact::predict(self.group, lane, hint);
+                }
+            } else if self.columns || self.group.layout() == Layout::Columns {
                 // A 28-row checksum column alone typically occupies 112
                 // bytes. The directory must be verified before use.
                 hint(start);
@@ -209,7 +215,7 @@ impl Probe<'_> {
                 // For plain KV Hybrid, predict the payload before reading
                 // the directory. Exact for one-byte linear steps, approximate
                 // for mixed lengths. Never use the prediction for decoding.
-                let n = usize::from(self.group.num_entries);
+                let n = usize::from(self.group.count());
                 let prefix = 8 + 6 + 11 + 4 * n;
                 if info > prefix && info - prefix <= n * 255 {
                     let predicted = start + prefix + lane * ((info - prefix) / n);
@@ -224,6 +230,15 @@ impl Probe<'_> {
         }
     }
 
+    pub(super) fn read_one(self, key: &Bytes, ordinal: u64) -> anyhow::Result<Option<Value>> {
+        // Windows have already issued these hints during the probe phase.
+        #[cfg(target_arch = "x86_64")]
+        if self.group.layout() == Layout::Variable {
+            self.prefetch();
+        }
+        self.read(key, ordinal)
+    }
+
     pub(crate) fn read(self, key: &Bytes, ordinal: u64) -> anyhow::Result<Option<Value>> {
         let Self {
             map,
@@ -231,7 +246,10 @@ impl Probe<'_> {
             mut lanes,
             columns,
         } = self;
-        if columns {
+        if matches!(g.layout(), Layout::Fixed | Layout::Variable) {
+            return compact::get(map, g, lanes, key, ordinal);
+        }
+        if columns || g.layout() == Layout::Columns {
             return columns::get(map, g, lanes, key, ordinal);
         }
         while lanes != 0 {
@@ -246,7 +264,7 @@ impl Probe<'_> {
             let (start, end) = bounds(data, stride, lane)?;
             if stride == 0 {
                 ensure!(
-                    start >= (usize::from(g.num_entries) + 1) * 4
+                    start >= (usize::from(g.count()) + 1) * 4
                         && (info == VARIABLE || end <= info - VARIABLE - 12),
                     "invalid ordered offsets"
                 );

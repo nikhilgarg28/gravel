@@ -40,16 +40,18 @@ impl Fixture {
         let mut groups = Vec::with_capacity(count);
         let mut offset = 0;
         for _ in 0..count {
-            let (size, uniform) = encoder.write(&mut out, entries, offset).await.unwrap();
+            let (size, layout) = encoder.write(&mut out, entries, offset).await.unwrap();
             let mut g = Group {
                 l2_offset: offset,
-                num_entries: entries.len() as u8,
+                count_and_layout: entries.len() as u8,
                 frame_bytes: [0; 3],
                 fps: [0; 28],
             };
             offset += size as u32;
             if mode == Compression::RawRows {
-                rows::set_layout(&mut g, uniform as u8, offset as u64).unwrap();
+                compact::install(&mut g, layout, offset as u64).unwrap();
+            } else if mode == Compression::LegacyRows {
+                rows::set_layout(&mut g, layout[0], offset as u64).unwrap();
             } else {
                 g.frame_bytes.copy_from_slice(&size.to_le_bytes()[..3]);
             }
@@ -91,9 +93,9 @@ async fn matched_lane() {
         let fixture = if mixed { "mixed" } else { "fixed" };
         // Keep query keys hot. Only the frame and group addresses vary.
         let count = 1 << 17;
-        let raw = Fixture::build(&entries, Compression::RawRows, count).await;
+        let raw = Fixture::build(&entries, Compression::LegacyRows, count).await;
         let hybrid = Fixture::build(&entries, Compression::Hybrid, count).await;
-        let compact = Fixture::compact(&entries, count).await;
+        let compact = Fixture::build(&entries, Compression::RawRows, count).await;
         let map = &hybrid.map;
         let p = payload(map, &hybrid.groups[0]).unwrap();
         let (meta, body) = sections(p, 28, 0).unwrap();
@@ -102,7 +104,7 @@ async fn matched_lane() {
         for (i, (k, _, _, v)) in entries.iter().enumerate() {
             let lanes = 1 << (2 * i);
             for hit in [
-                compact.direct(0, lanes, k, 0),
+                rows::selected(&compact.map, &compact.groups[0], lanes).read(k, 0),
                 rows::selected(&raw.map, &raw.groups[0], lanes).read(k, 0),
                 get(map, &hybrid.groups[0], lanes, k, 0),
                 lookup(BlockView::open(p, 28, 0).unwrap(), map, lanes, k, 0),
@@ -172,8 +174,8 @@ async fn matched_lane() {
                     let name = format!("{fixture},{scope},{path}");
                     match path {
                         "compact" => measure(&name, trial, &trace, |g, i| {
-                            compact
-                                .direct(g & mask, 1 << (2 * i), &entries[i].0, 0)
+                            rows::selected(&compact.map, &compact.groups[g & mask], 1 << (2 * i))
+                                .read(&entries[i].0, 0)
                                 .unwrap()
                                 .unwrap()
                         }),
@@ -187,7 +189,7 @@ async fn matched_lane() {
                             let g = &hybrid.groups[g & mask];
                             let v = BlockView::open(
                                 payload(map, g).unwrap(),
-                                g.num_entries as usize,
+                                g.count() as usize,
                                 g.l2_offset,
                             )
                             .unwrap();
@@ -211,106 +213,5 @@ async fn matched_lane() {
                 paths.rotate_left(1);
             }
         }
-    }
-}
-// Test-only alternative. Three resident bytes hold constant key width
-// and a u16 stride, or zero stride for adjacent u16 offsets. Ordinal,
-// expiry and kind are implicit. Bind the key width to every inline CRC.
-// This only models direct hits, with no storage format or option added.
-impl Fixture {
-    async fn compact(entries: &[Entry], count: usize) -> Self {
-        let width = u8::try_from(entries[0].0.len()).unwrap();
-        let len = |e: &Entry| 4 + e.0.len() + value(&e.3).len();
-        let first = len(&entries[0]);
-        let stride = if entries.iter().all(|e| len(e) == first) {
-            first as u16
-        } else {
-            0
-        };
-        let [lo, hi] = stride.to_le_bytes();
-        let mut data = vec![width, lo, hi];
-        if stride == 0 {
-            let mut end = 2 * (entries.len() + 1);
-            data.extend_from_slice(&(end as u16).to_le_bytes());
-            for e in entries {
-                end += len(e);
-                data.extend_from_slice(&u16::try_from(end).unwrap().to_le_bytes());
-            }
-        }
-        let mut crcs = Vec::new();
-        for (i, (key, _, o, v)) in entries.iter().enumerate() {
-            assert_eq!(*o, 0);
-            assert!(matches!(v, Value::Data { expiry: None, .. }));
-            assert_eq!(key.len(), width as usize);
-            let pos = data.len();
-            data.extend_from_slice(&[0; 4]);
-            data.extend_from_slice(key);
-            data.extend_from_slice(value(v));
-            crcs.push((
-                pos,
-                crc32fast::hash(&data[pos + 4..]) ^ i as u32 ^ (u32::from(width) << 24),
-            ));
-        }
-        let file = tempfile::tempfile().unwrap();
-        let mut out = BufWriter::with_capacity(256 << 10, File::from_std(file));
-        let mut offset = 0;
-        let mut groups = Vec::with_capacity(count);
-        for _ in 0..count {
-            groups.push(Group {
-                l2_offset: offset,
-                num_entries: entries.len() as u8,
-                frame_bytes: [width, lo, hi],
-                fps: [0; 28],
-            });
-            for &(pos, crc) in &crcs {
-                data[pos..pos + 4].copy_from_slice(&(crc ^ offset).to_le_bytes());
-            }
-            offset += write_frame(&mut out, &[], &data).await.unwrap() as u32;
-        }
-        Self::finish(groups, out).await
-    }
-
-    fn direct(
-        &self,
-        index: usize,
-        mut lanes: u64,
-        key: &Bytes,
-        ord: u64,
-    ) -> anyhow::Result<Option<Value>> {
-        let g = &self.groups[index];
-        let [width, lo, hi] = g.frame_bytes;
-        let stride = u16::from_le_bytes([lo, hi]) as usize;
-        let data = self
-            .map
-            .get(g.l2_offset as usize + 11..)
-            .context("bad offset")?;
-        while lanes != 0 {
-            let i = lanes.trailing_zeros() as usize / 2;
-            lanes &= lanes - 1;
-            let (start, end) = if stride != 0 {
-                (i * stride, (i + 1) * stride)
-            } else {
-                let pair = data.get(2 * i..2 * i + 4).context("short directory")?;
-                let start = u16::from_le_bytes(pair[..2].try_into()?) as usize;
-                ensure!(start >= 2 * (g.num_entries as usize + 1), "bad start");
-                (start, u16::from_le_bytes(pair[2..].try_into()?) as usize)
-            };
-            let (sum, row) = data
-                .get(start..end)
-                .and_then(|r| r.split_at_checked(4))
-                .context("short record")?;
-            ensure!(
-                rows::checksum(row, g.l2_offset ^ (u32::from(width) << 24), i) == sum,
-                "bad checksum"
-            );
-            let (k, v) = row.split_at_checked(width as usize).context("short key")?;
-            if ord == 0 && k == key.as_ref() {
-                return Ok(Some(Value::Data {
-                    bytes: self.map.slice_ref(v),
-                    expiry: None,
-                }));
-            }
-        }
-        Ok(None)
     }
 }

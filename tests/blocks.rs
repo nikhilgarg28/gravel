@@ -10,6 +10,7 @@ async fn variable_groups_round_trip_and_repack_across_runs() {
     opts.blocks = BlockOptions {
         target_bytes: 200,
         zstd_level: -2,
+        compression: gravel::Compression::Zstd,
         ..Default::default()
     };
     opts.compaction = Compaction::Tiered {

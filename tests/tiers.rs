@@ -443,6 +443,8 @@ async fn exit_after_partial_merge_replays_newer_wal() {
 async fn planner_uses_an_eligible_suffix_when_first_window_is_too_large() {
     let dir = TempDir::new().unwrap();
     let mut opts = config(&dir, 3);
+    // Exercise the exact v2 row-byte budget, including the skipped prefix.
+    opts.blocks.compression = gravel::Compression::Zstd;
     opts.compaction = Compaction::Tiered {
         fan_in: 3,
         max_input_bytes: 1000,
@@ -486,6 +488,7 @@ async fn old_filters_merge_with_new_counts_and_detect_corruption_beyond_first_ch
     opts.num_partitions = 1;
     opts.max_memtable_size = 4 << 20;
     opts.compaction = Compaction::Manual;
+    opts.blocks.compression = gravel::Compression::Zstd;
     let db = DB::open(opts.clone()).await.unwrap();
     // Enough groups to cross both the 4 KiB page and 64 KiB checksum boundaries.
     let mut batch = WriteBatch::new();

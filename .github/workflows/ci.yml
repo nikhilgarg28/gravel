@@ -24,6 +24,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked
       - run: cargo test --locked --release
+      - name: Check automatic group selection against v5 and LMDB
+        run: GRAVEL_QUICK=1 cargo test --locked --release --lib disk::compact::bench::compare -- --ignored
       - name: Verify Linux disk backend and sharded recovery
         run: |
           cargo test --locked --all-features --test shards --test tiers --test blocks --test clients --test mapped --test points --test buckets -- --nocapture

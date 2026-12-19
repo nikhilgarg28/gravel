@@ -46,22 +46,40 @@ pub struct CacheLimits {
     pub max_bytes: u64,
 }
 
-/// Encoding for newly published blocks. The default keeps writing v2 runs.
+/// Encoding for newly published blocks. Older runs keep their original layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Compression {
-    #[default]
+    /// Zstandard-compressed v2 runs.
     Zstd,
     /// Keep Zstandard only when it saves at least one eighth of the row bytes.
     Adaptive,
     /// No compression. Each block still has a length and CRC.
     Raw,
-    /// Scan-capable raw groups with a checksum per row (v5). A full
-    /// fingerprint index plus open_mmap enables direct lane reads.
+    /// Ordered v7 groups. Automatically pack ordinary KV rows, share
+    /// repeated keys when worthwhile, or retain full row metadata.
+    /// Full fingerprints and open_mmap enable direct lane reads.
+    #[default]
     RawRows,
+    // Keep the old writer for controlled tests only. v5 is always readable.
+    #[cfg(test)]
+    LegacyRows,
     /// Encode metadata, keys and values as separate columns (v6).
     Columns,
     /// Encode metadata as columns and keep each key beside its value (v6).
     Hybrid,
+}
+
+impl Compression {
+    pub(crate) fn version(self) -> u8 {
+        match self {
+            Self::Zstd => 2,
+            Self::Raw | Self::Adaptive => 3,
+            #[cfg(test)]
+            Self::LegacyRows => 5,
+            Self::Columns | Self::Hybrid => 6,
+            Self::RawRows => 7,
+        }
+    }
 }
 
 /// Write policy for new immutable runs, including compaction outputs.
@@ -95,7 +113,7 @@ impl Default for BlockOptions {
         Self {
             target_bytes: 16 << 10,
             zstd_level: 1,
-            compression: Compression::Zstd,
+            compression: Compression::default(),
             point_index: false,
         }
     }

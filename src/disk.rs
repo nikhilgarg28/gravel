@@ -1895,11 +1895,11 @@ mod tests {
         entries: Vec<((Bytes, u64), Value)>,
     ) -> Memtable {
         let mut table = Memtable::new(id, num_partitions);
-        let entries: Vec<_> = entries
-            .into_iter()
-            .map(|((key, ordinal), value)| (key, ordinal, value))
-            .collect();
-        table.apply(&entries);
+        table.apply(
+            entries
+                .into_iter()
+                .map(|((key, ordinal), value)| (key, ordinal, value)),
+        );
         table
     }
 

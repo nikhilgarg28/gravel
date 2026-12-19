@@ -180,7 +180,7 @@ impl DB {
                     !options.point_only || entries.iter().all(|e| e.1 == 0),
                     "unexpected WAL ordinal"
                 );
-                sealed.apply(&entries);
+                sealed.apply(entries);
                 let sealed = Arc::new(sealed);
                 pending.push_back((sealed, end_crc));
                 crc = end_crc;
@@ -197,7 +197,7 @@ impl DB {
                 !options.point_only || entries.iter().all(|e| e.1 == 0),
                 "unexpected WAL ordinal"
             );
-            active.apply(&entries);
+            active.apply(entries);
             (manifest, wal, bytes, active)
         } else {
             let mut files = fs::read_dir(dir).await?;
@@ -809,7 +809,9 @@ impl Table for DB {
             let result = writer.wal.write_batch(&batch).await;
             let bytes = writer.record(result)?;
             writer.wal_bytes += bytes;
-            db.view.write().await.active.apply(batch.entries());
+            // The WAL has consumed the batch. Transfer ownership without
+            // promoting unique Bytes buffers to shared allocations.
+            db.view.write().await.active.apply(batch.into_entries());
             if writer.wal_bytes >= threshold {
                 let result = writer.seal(&db.view).await;
                 writer.record(result)?;

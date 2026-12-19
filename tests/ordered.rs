@@ -166,6 +166,13 @@ async fn sharded_point_and_scan_check_exact_ordinal_even_with_a_tag_collision() 
         Some("two".into()),
     ];
     assert_eq!(db.get_many(&q).await.unwrap(), want);
+    let local = db
+        .shard(0)
+        .unwrap()
+        .read_on_owner(async move |reader| reader.get_many(&q).await)
+        .await
+        .unwrap();
+    assert_eq!(local, want);
     assert_eq!(
         db.scan(&key, a, b, None).await.unwrap(),
         vec![(a, "one".into()), (b, "two".into())]
@@ -232,4 +239,66 @@ async fn oversized_rows_fall_back_to_frame_length_and_row_directory() {
         DB::open(opts).await.unwrap().get(&k, 0).await.unwrap(),
         Some(v)
     );
+}
+
+#[tokio::test]
+async fn owner_windows_keep_order_across_versions_tombstones_and_memory() {
+    for residency in [IndexResidency::Full, IndexResidency::Bottommost] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = ShardOptions::new(options(&dir), 1);
+        opts.shards = 1;
+        opts.db.index_residency = residency;
+        // SAFETY: temporary directory owned exclusively by this test.
+        let db = unsafe { ShardedDB::open_mmap(opts).await.unwrap() };
+        let k = Bytes::from("versions");
+        let mut points = Vec::new();
+        let mut want = Vec::new();
+        let mut old = WriteBatch::new();
+        let mut new = WriteBatch::new();
+        let mut active = WriteBatch::new();
+        for i in 0..100u64 {
+            let value = Bytes::from(vec![i as u8; (i % 43) as usize]);
+            old.set(k.clone(), i, value.clone(), None);
+            points.push((k.clone(), i));
+            want.push(match i % 5 {
+                0 => {
+                    new.delete(k.clone(), i);
+                    None
+                }
+                1 => {
+                    new.set(k.clone(), i, "new".into(), None);
+                    Some(Bytes::from("new"))
+                }
+                2 => {
+                    active.delete(k.clone(), i);
+                    None
+                }
+                3 => {
+                    active.set(k.clone(), i, "active".into(), None);
+                    Some(Bytes::from("active"))
+                }
+                _ => Some(value),
+            });
+        }
+        for b in [old, new] {
+            db.update(b).await.unwrap();
+            db.flush().await.unwrap();
+        }
+        db.update(active).await.unwrap();
+        points.reverse();
+        want.reverse();
+        points.extend([(k.clone(), u64::MAX), (k, 1), ("unknown".into(), 0)]);
+        want.extend([None, Some(Bytes::from("new")), None]);
+        let values = db
+            .shard(0)
+            .unwrap()
+            .read_on_owner(async move |reader| {
+                assert!(reader.get_many(&[]).await?.is_empty());
+                reader.get_many(&points).await
+            })
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        assert_eq!(values, want);
+    }
 }

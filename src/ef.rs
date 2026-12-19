@@ -959,6 +959,12 @@ impl BitVecSelect0 {
 #[inline]
 fn select_in_word_1(mut w: u64, r: usize) -> usize {
     debug_assert!(r < w.count_ones() as usize);
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("bmi2") {
+        // SAFETY: feature detected above. Deposit one set bit at the
+        // r-th set position in the word. The caller guarantees r < 64.
+        return unsafe { std::arch::x86_64::_pdep_u64(1u64 << r, w) }.trailing_zeros() as usize;
+    }
     for _ in 0..r {
         w &= w - 1;
     }
@@ -979,6 +985,15 @@ fn low_mask_u64(bits: usize) -> u64 {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn select_within_dense_and_sparse_words() {
+        for word in [1u64, 1 << 63, u64::MAX, 0xaaaa5555deadbeef] {
+            for (rank, bit) in (0..64).filter(|&i| word & (1 << i) != 0).enumerate() {
+                assert_eq!(select_in_word_1(word, rank), bit);
+            }
+        }
+    }
 
     #[test]
     fn test_candidate_ub_ranges_cover_truth() {

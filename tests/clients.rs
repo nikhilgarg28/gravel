@@ -27,6 +27,13 @@ async fn shard_endpoints_route_validate_and_drain() {
             .await,
         Err(GravelError::WrongShard)
     ));
+    let bad = key.clone();
+    assert!(matches!(
+        wrong
+            .read_on_owner(async move |r| r.get_many(&[(bad, 0)]).await)
+            .await,
+        Err(GravelError::WrongShard)
+    ));
     assert!(db.run_stats(shard).await.unwrap().is_empty());
     let mut b = WriteBatch::new();
     b.set(key.clone(), 1, Bytes::from_static(&[2]), None);

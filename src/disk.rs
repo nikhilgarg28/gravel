@@ -49,6 +49,7 @@ mod points;
 mod residency;
 mod rows;
 use residency::{Index, Scratch};
+pub(crate) use rows::Probe;
 mod merge;
 
 impl DiskTable {
@@ -1446,6 +1447,20 @@ impl DiskTable {
         Some(index.get(map, key, hash, ordinal).map_err(Into::into))
     }
 
+    /// Outer None requests ordinary lookup for another layout. Inner
+    /// None rules out this run with no data access.
+    pub(crate) fn row_probe(&self, hash: u64, ordinal: u64) -> Option<Option<Probe<'_>>> {
+        if !self.raw_rows {
+            return None;
+        }
+        let Index::Full(parts) = &self.l1_groups else {
+            return None;
+        };
+        let map = self.mapped.as_ref()?;
+        let p = utils::partition_from_hash(hash, self.num_partitions) as usize;
+        Some(rows::probe(map, &self.l0_efs[p], &parts[p], hash, ordinal))
+    }
+
     // This entry is only reached after the cross-run Bloom check. The
     // single-run bypass above remains limited to the two hash layouts.
     pub(crate) fn filtered_point(
@@ -1454,14 +1469,11 @@ impl DiskTable {
         hash: u64,
         ordinal: u64,
     ) -> Option<GravelResult<Option<Value>>> {
-        if self.raw_rows
-            && let Index::Full(parts) = &self.l1_groups
-            && let Some(map) = &self.mapped
-        {
-            let p = utils::partition_from_hash(hash, self.num_partitions) as usize;
-            return Some(
-                rows::get(map, &self.l0_efs[p], &parts[p], key, hash, ordinal).map_err(Into::into),
-            );
+        if let Some(probe) = self.row_probe(hash, ordinal) {
+            return Some(match probe {
+                Some(hit) => hit.read(key, ordinal).map_err(Into::into),
+                None => Ok(None),
+            });
         }
         self.point(key, hash, ordinal)
     }

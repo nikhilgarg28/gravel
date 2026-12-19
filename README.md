@@ -134,8 +134,17 @@ let first_chunk = client.read_on_owner(async move |reader| {
 # }
 ```
 
-Owner callbacks can read or scan one shard. Each lookup sees its own
-view. Keep callbacks short. Do not block, call maintenance or enqueue
+Within a callback, `reader.get_many(&points).await?` accepts a slice of
+`(Bytes, u64)` pairs for that shard. It returns results in input order
+and preserves duplicates. For full-index ordered mmap runs, each window
+of up to 32 probes shares a view and stages matching rows before reading
+them. On x86-64 the first row or its offset pair is prefetched. A tag
+collision without a matching key or a different candidate layout falls
+back to ordinary reads for that window. There is no batch snapshot
+guarantee.
+
+Owner callbacks can read or scan one shard. Keep callbacks short.
+Do not block, call maintenance or enqueue
 nested work on the same worker. This can deadlock a full queue or a
 maintenance barrier. Prefer `get_many` for independent cross-shard keys.
 

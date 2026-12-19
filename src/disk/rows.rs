@@ -141,51 +141,90 @@ pub(super) fn decode<T>(
     Ok(result)
 }
 
-pub(super) fn get(
-    map: &Bytes,
+/// Borrows the group and its backing mapping from an immutable run.
+#[derive(Clone, Copy)]
+pub(crate) struct Probe<'a> {
+    map: &'a Bytes,
+    group: &'a Group,
+    lanes: u64,
+}
+
+pub(super) fn probe<'a>(
+    map: &'a Bytes,
     ef: &EF,
-    groups: &[Group],
-    key: &Bytes,
+    groups: &'a [Group],
     hash: u64,
     ordinal: u64,
-) -> anyhow::Result<Option<Value>> {
+) -> Option<Probe<'a>> {
     #[cfg(feature = "bench-metrics")]
     crate::metrics::record(|m| m.runs += 1);
     let end = ef.upper_bound_exact(combine(hash, ordinal));
-    let Some(i) = end.checked_sub(1) else {
-        return Ok(None);
-    };
+    let i = end.checked_sub(1)?;
     #[cfg(feature = "bench-metrics")]
     crate::metrics::record(|m| m.groups += 1);
     let g = &groups[i];
-    let mut lanes = g.matching_lanes::<0xffff>(utils::fingerprint(hash, ordinal));
+    let lanes = g.matching_lanes::<0xffff>(utils::fingerprint(hash, ordinal));
     #[cfg(feature = "bench-metrics")]
     if lanes != 0 {
         crate::metrics::record(|m| m.reads += 1);
     }
-    while lanes != 0 {
-        let lane = lanes.trailing_zeros() as usize / 2;
-        lanes &= lanes - 1;
-        let info = layout(g);
-        let data = map
-            .get(g.l2_offset as usize..)
-            .and_then(|s| s.get(12..))
-            .context("short ordered frame")?;
-        let stride = if info < VARIABLE { info } else { 0 };
-        let (start, end) = bounds(data, stride, lane)?;
-        if stride == 0 {
-            ensure!(
-                start >= (usize::from(g.num_entries) + 1) * 4
-                    && (info == VARIABLE || end <= info - VARIABLE - 12),
-                "invalid ordered offsets"
-            );
-        }
-        let row = data.get(start..end).context("bad ordered row range")?;
-        if let Some(((), v)) = parse(row, Some(map), g.l2_offset, lane, |k, o| {
-            (k == key.as_ref() && o == ordinal).then_some(())
-        })? {
-            return Ok(Some(v));
+    (lanes != 0).then_some(Probe {
+        map,
+        group: g,
+        lanes,
+    })
+}
+
+impl Probe<'_> {
+    /// Issue a hint for the first matching row, or the offset pair for
+    /// variable rows. Never dereference an unchecked on-disk address.
+    #[inline]
+    pub(crate) fn prefetch(self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let info = layout(self.group);
+            let lane = self.lanes.trailing_zeros() as usize / 2;
+            let pos =
+                self.group.l2_offset as usize + 12 + lane * if info < VARIABLE { info } else { 4 };
+            if let Some(byte) = self.map.get(pos) {
+                // SAFETY: in bounds for the lifetime of this probe. SSE is
+                // baseline on x86-64 and this instruction only hints.
+                unsafe { _mm_prefetch(byte as *const u8 as *const i8, _MM_HINT_T0) };
+            }
         }
     }
-    Ok(None)
+
+    pub(crate) fn read(self, key: &Bytes, ordinal: u64) -> anyhow::Result<Option<Value>> {
+        let Self {
+            map,
+            group: g,
+            mut lanes,
+        } = self;
+        while lanes != 0 {
+            let lane = lanes.trailing_zeros() as usize / 2;
+            lanes &= lanes - 1;
+            let info = layout(g);
+            let data = map
+                .get(g.l2_offset as usize..)
+                .and_then(|s| s.get(12..))
+                .context("short ordered frame")?;
+            let stride = if info < VARIABLE { info } else { 0 };
+            let (start, end) = bounds(data, stride, lane)?;
+            if stride == 0 {
+                ensure!(
+                    start >= (usize::from(g.num_entries) + 1) * 4
+                        && (info == VARIABLE || end <= info - VARIABLE - 12),
+                    "invalid ordered offsets"
+                );
+            }
+            let row = data.get(start..end).context("bad ordered row range")?;
+            if let Some(((), v)) = parse(row, Some(map), g.l2_offset, lane, |k, o| {
+                (k == key.as_ref() && o == ordinal).then_some(())
+            })? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
 }

@@ -147,6 +147,7 @@ pub(crate) struct Probe<'a> {
     map: &'a Bytes,
     group: &'a Group,
     lanes: u64,
+    columns: bool,
 }
 
 pub(super) fn probe<'a>(
@@ -155,6 +156,7 @@ pub(super) fn probe<'a>(
     groups: &'a [Group],
     hash: u64,
     ordinal: u64,
+    columns: bool,
 ) -> Option<Probe<'a>> {
     #[cfg(feature = "bench-metrics")]
     crate::metrics::record(|m| m.runs += 1);
@@ -172,12 +174,13 @@ pub(super) fn probe<'a>(
         map,
         group: g,
         lanes,
+        columns,
     })
 }
 
 impl Probe<'_> {
-    /// Issue a hint for the first matching row, or the offset pair for
-    /// variable rows. Never dereference an unchecked on-disk address.
+    /// Hint the first matching row, its offset pair or v6 metadata.
+    /// Never dereference an unchecked on-disk address.
     #[inline]
     pub(crate) fn prefetch(self) {
         #[cfg(target_arch = "x86_64")]
@@ -185,12 +188,26 @@ impl Probe<'_> {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
             let info = layout(self.group);
             let lane = self.lanes.trailing_zeros() as usize / 2;
-            let pos =
-                self.group.l2_offset as usize + 12 + lane * if info < VARIABLE { info } else { 4 };
-            if let Some(byte) = self.map.get(pos) {
-                // SAFETY: in bounds for the lifetime of this probe. SSE is
-                // baseline on x86-64 and this instruction only hints.
-                unsafe { _mm_prefetch(byte as *const u8 as *const i8, _MM_HINT_T0) };
+            let start = self.group.l2_offset as usize;
+            let hint = |pos| {
+                if let Some(byte) = self.map.get(pos) {
+                    // SAFETY: in bounds for the lifetime of this probe.
+                    // SSE is baseline on x86-64. This only issues a hint.
+                    unsafe { _mm_prefetch(byte as *const u8 as *const i8, _MM_HINT_T0) };
+                }
+            };
+            if self.columns {
+                // A 28-row checksum column alone typically occupies 112
+                // bytes. The directory must be verified before use.
+                hint(start);
+                if info > 64 {
+                    hint(start + 64);
+                }
+                if info > 128 {
+                    hint(start + 128);
+                }
+            } else {
+                hint(start + 12 + lane * if info < VARIABLE { info } else { 4 });
             }
         }
     }
@@ -200,7 +217,11 @@ impl Probe<'_> {
             map,
             group: g,
             mut lanes,
+            columns,
         } = self;
+        if columns {
+            return columns::get(map, g, lanes, key, ordinal);
+        }
         while lanes != 0 {
             let lane = lanes.trailing_zeros() as usize / 2;
             lanes &= lanes - 1;

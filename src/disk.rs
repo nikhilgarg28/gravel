@@ -27,8 +27,7 @@ pub struct DiskTable {
     l1_groups: Index,
     data_file: Arc<std::fs::File>,
     mapped: Option<Bytes>,
-    mixed: bool,
-    raw_rows: bool,
+    version: u8,
     points: Option<Arc<points::Points>>,
     buckets: Option<buckets::Buckets>,
     data_len: u64,
@@ -45,6 +44,7 @@ pub(crate) enum Build<'a> {
 
 pub(crate) mod batch;
 mod buckets;
+mod columns;
 mod points;
 mod residency;
 mod rows;
@@ -173,8 +173,7 @@ impl DiskTable {
                     l1_groups,
                     data_file: self.data_file.clone(),
                     mapped: self.mapped.clone(),
-                    mixed: self.mixed,
-                    raw_rows: self.raw_rows,
+                    version: self.version,
                     points: self.points.clone(),
                     buckets: None,
                     data_len: self.data_len,
@@ -265,7 +264,7 @@ impl DiskTable {
 
         // Read partition positions array
         ensure!(
-            matches!(footer.version, 2..=5) && footer.num_partitions > 0,
+            matches!(footer.version, 2..=6) && footer.num_partitions > 0,
             "unsupported index format"
         );
         let pos_offset = footer.partition_pos_offset as usize;
@@ -361,8 +360,7 @@ impl DiskTable {
                 l0_efs: Arc::default(),
                 l1_groups: Index::Full(Vec::new()),
                 mapped,
-                mixed: false,
-                raw_rows: false,
+                version: footer.version,
                 points: None,
                 buckets: Some(buckets),
                 data_file,
@@ -433,8 +431,7 @@ impl DiskTable {
             l1_groups,
             mapped,
             buckets: None,
-            mixed: footer.version == 3,
-            raw_rows: footer.version == 5,
+            version: footer.version,
             points,
             data_file,
             data_len,
@@ -627,7 +624,12 @@ async fn write_groups(
                     let Some(row) = rows.next().await? else { break };
                     row
                 };
-                let len = if blocks.compression == crate::Compression::RawRows {
+                let len = if matches!(
+                    blocks.compression,
+                    crate::Compression::RawRows
+                        | crate::Compression::Columns
+                        | crate::Compression::Hybrid
+                ) {
                     rows::size(&k, &v) as u64
                 } else {
                     14 + k.len() as u64 + v.size()
@@ -752,7 +754,16 @@ impl Encoder {
         let buffer = &mut self.plain;
         buffer.clear();
 
-        let direct = self.mode == crate::Compression::RawRows;
+        use crate::Compression;
+        if matches!(self.mode, Compression::Columns | Compression::Hybrid) {
+            columns::write(buffer, entries, offset, self.mode == Compression::Hybrid)?;
+            let size = write_frame(file, &[], buffer).await?;
+            if buffer.capacity() > REUSE_LIMIT {
+                *buffer = Vec::new();
+            }
+            return Ok((size, false));
+        }
+        let direct = self.mode == Compression::RawRows;
         let uniform = direct && rows::directory(buffer, entries)?;
         for (lane, (key, hash, ordinal, value)) in entries.iter().enumerate() {
             let start = buffer.len();
@@ -804,7 +815,6 @@ impl Encoder {
 
         let compressed = &mut self.compressed;
         compressed.clear();
-        use crate::Compression;
         if !direct && self.mode != Compression::Raw {
             compressed.try_reserve_exact(zstd::zstd_safe::compress_bound(buffer.len()))?;
             self.codec.compress_to_buffer(buffer, compressed)?;
@@ -824,23 +834,32 @@ impl Encoder {
         } else {
             &prefix[..]
         };
-        let len = u32::try_from(tag.len() + payload.len())?;
-        let mut crc = crc32fast::Hasher::new();
-        crc.update(tag);
-        crc.update(payload);
-        file.write_u32_le(len).await?;
-        file.write_u32_le(crc.finalize()).await?;
-        if !tag.is_empty() {
-            file.write_all(tag).await?;
-        }
-        file.write_all(payload).await?;
-        let size = 8 + u64::from(len);
+        let size = write_frame(file, tag, payload).await?;
         if buffer.capacity() > REUSE_LIMIT {
             *buffer = Vec::new();
             *compressed = Vec::new();
         }
         Ok((size, uniform))
     }
+}
+
+async fn write_frame(
+    file: &mut BufWriter<File>,
+    tag: &[u8],
+    payload: &[u8],
+) -> anyhow::Result<u64> {
+    let len = u32::try_from(tag.len() + payload.len())?;
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(tag);
+    crc.update(payload);
+    file.write_u32_le(len).await?;
+    file.write_u32_le(crc.finalize()).await?;
+    if !tag.is_empty() {
+        file.write_all(tag).await?;
+    }
+    file.write_all(payload).await?;
+    let size = 8 + u64::from(len);
+    Ok(size)
 }
 
 // compile time assert that the struct is exactly 64 bytes
@@ -989,6 +1008,11 @@ async fn write_footer(
     let footer = Footer {
         version: if point_only {
             4
+        } else if matches!(
+            blocks.compression,
+            crate::Compression::Columns | crate::Compression::Hybrid
+        ) {
+            6
         } else if blocks.compression == crate::Compression::RawRows {
             5
         } else if blocks.compression == crate::Compression::Zstd {
@@ -1143,8 +1167,7 @@ impl DiskTable {
 
 struct Frame {
     mapped: Option<Bytes>,
-    mixed: bool,
-    raw_rows: bool,
+    version: u8,
     file: Arc<std::fs::File>,
     offset: u64,
     size: usize,
@@ -1157,10 +1180,9 @@ impl Frame {
         Self {
             file: table.data_file.clone(),
             mapped: table.mapped.clone(),
-            mixed: table.mixed,
-            raw_rows: table.raw_rows,
+            version: table.version,
             offset: group.l2_offset.into(),
-            size: if table.raw_rows && matches!(table.l1_groups, Index::Full(_)) {
+            size: if table.version == 5 && matches!(table.l1_groups, Index::Full(_)) {
                 rows::frame_len(group)
             } else {
                 u32::from_le_bytes([a, b, c, 0]) as usize
@@ -1263,13 +1285,25 @@ impl Frame {
         select: impl Fn(&[u8], u64) -> Option<T>,
     ) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
         let data = payload(frame)?;
-        if self.raw_rows {
+        if self.version == 6 {
+            return Ok((
+                columns::decode(
+                    data,
+                    self.mapped.as_ref(),
+                    count,
+                    self.offset as u32,
+                    select,
+                )?,
+                None,
+            ));
+        }
+        if self.version == 5 {
             return Ok((
                 rows::decode(data, self.mapped.as_ref(), count, select)?,
                 None,
             ));
         }
-        let compressed = if self.mixed {
+        let compressed = if self.version == 3 {
             match data.split_first() {
                 Some((&RAW, bytes)) => {
                     if let Some(map) = &self.mapped {
@@ -1450,7 +1484,7 @@ impl DiskTable {
     /// Outer None requests ordinary lookup for another layout. Inner
     /// None rules out this run with no data access.
     pub(crate) fn row_probe(&self, hash: u64, ordinal: u64) -> Option<Option<Probe<'_>>> {
-        if !self.raw_rows {
+        if !matches!(self.version, 5 | 6) {
             return None;
         }
         let Index::Full(parts) = &self.l1_groups else {
@@ -1458,7 +1492,14 @@ impl DiskTable {
         };
         let map = self.mapped.as_ref()?;
         let p = utils::partition_from_hash(hash, self.num_partitions) as usize;
-        Some(rows::probe(map, &self.l0_efs[p], &parts[p], hash, ordinal))
+        Some(rows::probe(
+            map,
+            &self.l0_efs[p],
+            &parts[p],
+            hash,
+            ordinal,
+            self.version == 6,
+        ))
     }
 
     // This entry is only reached after the cross-run Bloom check. The

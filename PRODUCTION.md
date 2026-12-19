@@ -17,7 +17,7 @@ has additional requirements. The following are proposed release gates.
    old files until their snapshots finish. Opening or explicitly flushing
    a shard can wait for an entire cascade.
 3. `compact()` remains an explicit full rewrite. It bypasses the automatic
-   ceiling and has to fit in a single v2 output. Sharded maintenance
+   ceiling and has to fit in a single output run. Sharded maintenance
    operations drain requests and pause new dispatch on each owner.
 4. For disposable caches, `cache_limits` permanently drops whole oldest
    runs on publication and reopen. Live values can disappear. This mode

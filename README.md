@@ -5,15 +5,15 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 lookup, or scan a range of ordinals within one key.
 
 For point reads and ordinal scans together, see [ordered raw mmap](#ordered-raw-mmap),
-the [read path comparison](benches/ordered.md) and
-[owner batches against LMDB](benches/window.md).
+the [automatic layout benchmark against v5 and LMDB](benches/compact.md)
+and the [read path comparison](benches/ordered.md).
 For small random reads without scans, see [point-only mmap](#point-only-mmap)
 and its [footprint and LMDB measurements](benches/buckets.md).
 
 By default, immutable tables group records by key hash, key and ordinal. A compact
 Elias–Fano index locates groups. Gravel keeps four-byte
 group offsets for one bottommost run per shard. All other runs can
-reject candidates before reading and decompressing the data block
+reject candidates before reading the data block
 using up to 28 fingerprints per 64-byte group. With fingerprints, scans check the
 high byte first, then the full fingerprints for ranges of up to 16
 ordinals. Comparisons use SSE2 on x86-64 and a scalar loop elsewhere.
@@ -71,8 +71,9 @@ cache.close().await?;
   writes. Cross-shard batches fail before any write. Scan endpoints are
   inclusive and limits apply after deletion and expiry checks.
 - **Hot data.** `decoded_cache_bytes` defaults to zero. Set a per-worker
-  budget to keep validated decoded groups in a FIFO. Point hits reuse the
-  fingerprint matches to locate rows. Returned `Bytes` values share the
+  budget to keep validated groups in a FIFO. Ordinary v7 file reads
+  cache the checked payload with its own directory. Mapped v7 reads
+  use the file directly. Cached v2/v3 reads reuse row positions. Returned `Bytes` values share the
   group, so even a small value can keep it alive after eviction or close.
   Budget separately for these handles, in-flight requests, cache metadata
   (including 112 bytes of offsets per group) and the OS page cache.
@@ -156,13 +157,19 @@ For new runs and compaction outputs, `DBOptions::blocks` defaults to
 `BlockOptions { target_bytes: 16 << 10, zstd_level: 1, ..Default::default() }`. Each group
 holds up to 28 rows and at most the target number of encoded bytes before
 compression, including keys and row metadata. One larger row occupies a
-group by itself. Each builder reuses its Zstandard context and buffers.
+group by itself. Builders reuse their buffers.
 Smaller targets reduce decoding per random hit and create more groups,
 increasing index memory. Negative Zstandard levels favor encoding speed.
 
 `blocks.compression` chooses the encoding for new files.
 
-- `Compression::Zstd` (default) keeps writing v2 blocks.
+- `Compression::RawRows` (default) writes ordered v7 runs. Each flush
+  and compaction selects the layout independently for each group.
+  The byte target and compaction ceiling count the ordinary v5 row size,
+  including its checksum and excluding frame and directory overhead.
+  See [automatic group selection](#automatic-group-selection).
+- `Compression::Zstd` keeps writing v2 blocks. Consider it for highly
+  compressible data or compatibility with an older reader.
 - `Compression::Adaptive` tries Zstandard and keeps it when it saves at
   least one eighth of the encoded bytes. Otherwise the block stays raw.
   This decision covers the whole group, which may contain both repetitive
@@ -170,9 +177,6 @@ increasing index memory. Negative Zstandard levels favor encoding speed.
 - `Compression::Raw` skips compression. Adaptive and raw write v3 runs
   with a codec byte covered by each block's checksum. Older binaries
   reject these runs on open.
-- `Compression::RawRows` writes v5 ordinal runs. It skips compression,
-  adds a CRC to each row and preserves the frame checksum. The target
-  counts encoded rows, excluding frame and directory overhead.
 - `Compression::Columns` and `Compression::Hybrid` opt into v6
   [column encoding](#column-encoding). They use the same row sizes as
   RawRows for group boundaries and the compaction byte ceiling. The
@@ -216,6 +220,31 @@ path checks block checksums and row structure. Cold page faults may stall
 the caller or the shard owner. Paged index reads still use the selected
 I/O backend. WALs and publication retain their usual I/O paths.
 
+### Automatic group selection
+
+Each v7 group has at most 28 records. Its layout is a writer decision
+and takes no additional space in the 64-byte fingerprint group.
+
+- **Compact rows** apply to ordinary data at ordinal zero with no expiry,
+  equal key lengths of at most 255 bytes and room for all records plus
+  the offset directory in 65,535 bytes. Equal record lengths use a
+  stride. Otherwise the group stores one more 16-bit offset than there
+  are rows. Each record contains a CRC, key and value. The CRC also
+  binds the record to the frame address, lane and key width.
+- **Split columns** can share the key of a list. For at least four
+  records with one key and at most 1 MiB of ordinary framed rows, the
+  writer tries the column encodings below. It keeps them if the total
+  frame is at least a quarter smaller. This threshold limits the extra
+  work on point hits. It is an internal heuristic.
+- **Ordinary rows** retain the full ordinal, expiry, record kind and
+  lengths, using v5 row encoding. This covers other groups, including
+  oversized records and mixed key widths.
+
+A checked index descriptor gives mapped readers the address calculation.
+A copy of the layout in the checksummed data frame lets scans, merges,
+paged and offsets-only readers decode each group independently. Rewriting
+a group can change its layout as records expire or are replaced.
+
 ### Ordered raw mmap
 
 Use this option for point lookups and scans of `(key, ordinal)` records.
@@ -223,11 +252,10 @@ It preserves the cross-run key filters, Elias–Fano directory and aligned
 fingerprint groups. No separate row hash table is needed.
 
 ```rust,no_run
-use gravel::{Compression, DBOptions, IndexResidency, ShardOptions, ShardedDB};
+use gravel::{DBOptions, IndexResidency, ShardOptions, ShardedDB};
 # #[tokio::main]
 # async fn main() -> anyhow::Result<()> {
 let mut db = DBOptions::new("ordered-cache".into(), 4, 8 << 20, 64);
-db.blocks.compression = Compression::RawRows;
 db.index_residency = IndexResidency::Full;
 db.link_runs = true;
 // SAFETY: the caller controls the directory and prevents mutation or
@@ -238,11 +266,12 @@ store.close().await?;
 # }
 ```
 
-A mapped v5 run with full fingerprints uses the exact Elias–Fano
+A mapped v5 or v7 run with full fingerprints uses the exact Elias–Fano
 predecessor. After a 16-bit tag match it reads the candidate row,
 checks that row's CRC, key and ordinal, and returns a shared slice.
 A fixed stride gives the row address directly for equal-size records.
-Other groups keep a small offset directory in the mapped data.
+Variable rows use a small offset directory in the mapped data.
+Split columns also verify the metadata checksum.
 Unrelated damage in a group may surface later during a scan, compaction
 or another point read. Those point reads bypass the decoded block cache.
 
@@ -250,19 +279,18 @@ Scans and compaction verify the entire frame CRC and parse each row. Ordinary
 file reads and runs with paged or offsets-only indexes also use the
 whole-frame path. The default bottommost policy therefore skips the
 direct lookup on a shard's only run. Select `Full` to enable it on
-every v5 run. The [measurement report](benches/ordered.md) covers the
+every v5 or v7 run. The [measurement report](benches/ordered.md) covers the
 RAM cost and the effect on scans.
 
 This write option only changes newly published runs. Ordinal databases
-can mix v2, v3, v5 and v6 runs. To rewrite existing ordinal runs, use
-`compact()` where retention allows it. Older readers reject v5.
+can mix v2, v3, v5, v6 and v7 runs. To rewrite existing ordinal runs, use
+`compact()` where retention allows it. Older readers reject v7.
 The key-only v4 layout below still requires a separate directory.
 
 ### Column encoding
 
-To try the experimental v6 layout, replace `Compression::RawRows` in
-the ordered mmap example with `Compression::Columns` or
-`Compression::Hybrid`. Both keep the same 64-byte fingerprint groups,
+To try the experimental v6 layout, set `db.blocks.compression` to
+`gravel::Compression::Columns` or `gravel::Compression::Hybrid`. Both keep the same 64-byte fingerprint groups,
 EF, Bloom filters and scan semantics. Each group contains up to 28 rows.
 
 Each integer column chooses the smallest supported representation by
@@ -287,10 +315,10 @@ and value checksum and compare the complete key and ordinal. Hashing,
 comparing and verifying payloads still cost time proportional to bytes
 touched. A scan, merge or ordinary file read verifies the entire frame.
 For ordinary KV groups with zero ordinals, no expiry or tombstones,
-a constant one-byte key length and packed u32 checksums, Hybrid recognizes
+a constant key length encoded in one byte and packed u32 checksums, Hybrid recognizes
 the encoding automatically and only uses the general decoder for offsets.
-The [point-read profile](benches/hybrid.md) compares this with RawRows
-and a restricted prototype. These formats add no per-record resident
+The [point-read profile](benches/hybrid.md) compares this with v5 rows
+and the prototype that led to v7. These formats add no per-record resident
 table. They affect newly published runs only. Older binaries reject v6, so back up before opting
 in. The v4 point-only store remains separate. See the
 [read, write and tier measurements](benches/columns.md) before choosing
@@ -379,7 +407,7 @@ let store = unsafe { ShardedDB::open_mmap(opts).await? };
   checksummed v3 index. Readers that understand v3 can skip the extension.
   Mapped opens load existing point tables independently of the write
   policy. Older runs use the group path until rewritten. The default
-  remains Zstd with the compact group index. Point tables require raw
+  uses automatic groups without a per-row table. Point tables require raw
   encoding. The group residency setting still governs the scan index.
 
 ## Read path and maintenance
@@ -569,8 +597,10 @@ runs. Older versions reject them. Both layouts use the v2 WAL.
 For the ordinal layout, v2 manifests remain readable. The first tiered
 replacement upgrades the manifest to v3 because file IDs no longer imply
 visibility order. Older binaries reject v3. Back up before upgrading.
-The WAL remains v2. Ordinal runs may be v2, v3, v5 or v6 independently
-of the manifest version. Older runs without a decoded length are readable
+The WAL remains v2. Ordinal runs may be v2, v3, v5, v6 or v7 independently
+of the manifest version. **New default writes use v7.** Older binaries
+reject these runs. To keep writing v2, explicitly select `Compression::Zstd`
+before opening, including on recovery. This does not downgrade existing runs. Older runs without a decoded length are readable
 but excluded from automatic merges. A
 successful manual compaction rewrites them with the new metadata.
 There is no migration from the original prototype. Keep partitions fixed.

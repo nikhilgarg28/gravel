@@ -4,11 +4,11 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 64-bit ordinal to a byte value. Use ordinal zero for a plain key-value
 lookup, or scan a range of ordinals within one key.
 
-For small random reads with exclusive access to the data files, see
-[indexed raw mmap](#indexed-raw-mmap) and the [owner-local measurements](benches/small.md).
+For small random reads without scans, see [point-only mmap](#point-only-mmap)
+and its [footprint and LMDB measurements](benches/buckets.md).
 
-Immutable tables group records by key hash, key and ordinal. A compact
-Elias–Fano index locates groups. By default Gravel keeps four-byte
+By default, immutable tables group records by key hash, key and ordinal. A compact
+Elias–Fano index locates groups. Gravel keeps four-byte
 group offsets for one bottommost run per shard. All other runs can
 reject candidates before reading and decompressing the data block
 using up to 28 fingerprints per 64-byte group. With fingerprints, scans check the
@@ -196,9 +196,56 @@ path checks block checksums and row structure. Cold page faults may stall
 the caller or the shard owner. Paged index reads still use the selected
 I/O backend. WALs and publication retain their usual I/O paths.
 
+### Point-only mmap
+
+For a plain byte-key cache, create a dedicated directory with
+`DBOptions::point_only()`. Reopen with the same option and `open_mmap`.
+The layout is fixed at creation, including in a sharded store. Existing
+databases keep their original layout. There is no in-place conversion.
+
+```rust,no_run
+use gravel::{DBOptions, ShardOptions, ShardedDB, Table, WriteBatch};
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+let options = DBOptions::new("point-cache".into(), 4, 8 << 20, 16).point_only();
+let opts = ShardOptions::new(options, 4);
+// SAFETY: only Gravel controls the directory. Published data files
+// remain immutable while any mapping or returned slice can exist.
+let db = unsafe { ShardedDB::open_mmap(opts).await? };
+let mut batch = WriteBatch::new();
+batch.put("book".into(), "page".into());
+db.update(batch).await?;
+db.flush().await?;
+assert_eq!(db.get_key(&"book".into()).await?, Some("page".into()));
+db.close().await?;
+# Ok(())
+# }
+```
+
+- Use `WriteBatch::put` and `WriteBatch::remove` for writes. Call
+  `get_key` on the DB, sharded DB or owner reader. Other APIs use
+  ordinal zero for the same key, including
+  `set` with a TTL and `get_many`. Scans and nonzero ordinals return
+  `GravelError::PointOnly`. The shared memtable and WAL still use ordinal
+  zero internally. Immutable rows omit it.
+- Each run hashes directly to a 64-byte bucket of up to 28 fingerprints.
+  Overflow continues in adjacent buckets. Each candidate requires a row
+  checksum and an exact key match. Equal-size rows use a stride. Other
+  buckets keep row boundaries in the mapped data file. Returned slices
+  can pin retired files. The [mapping safety requirements](#memory-mapped-reads)
+  also apply here.
+- The only resident disk index consists of buckets and partition
+  descriptors. `RunStats::index_bytes` counts their allocations.
+  Point-only runs omit Elias–Fano, Bloom filters, the optional row
+  table and compression. Group residency and block size settings have
+  no effect. Keep `link_runs` disabled. Each run uses about 2.8 bytes
+  per stored key on large uniform hash distributions. Tiny runs pay
+  for partial buckets and empty partitions. Multiple versions of a
+  key count separately until compaction.
+
 ### Indexed raw mmap
 
-For latency-sensitive point reads, use `BlockOptions::indexed_raw()`
+For scans alongside a larger point index, use `BlockOptions::indexed_raw()`
 with `open_mmap`. This trades additional RAM and disk space for one
 direct row lookup. It works with the existing sharding and LSM policies.
 
@@ -237,7 +284,9 @@ let store = unsafe { ShardedDB::open_mmap(opts).await? };
 
 ## Read path and maintenance
 
-After checking active and sealed memory, Gravel goes directly to the
+Point-only databases check active and sealed memory, then probe each
+run's buckets newest first. For the ordinal layout, after checking
+active and sealed memory, Gravel goes directly to the
 point table if there is just one indexed, mapped run. Otherwise it
 searches newest first. With `link_runs = true` (the default), it first
 checks a blocked Bloom filter for
@@ -301,7 +350,13 @@ options.index_residency = IndexResidency::Paged { min_level: 2 };
 
 ### Memory during a merge
 
-Gravel writes each output group immediately. It keeps one 128-bit
+Point-only builds stage up to 65,536 shared key and value handles in
+one partition to size its directory from surviving rows. Larger
+partitions take a counting pass and replay the merge in bounded chunks.
+Budget for one encoded output bucket, up to 28 records, plus one
+input bucket per run and ordinary writer buffers.
+
+The ordinal layout writes each output group immediately. It keeps one 128-bit
 signature per group in the current partition to build its Elias–Fano
 directory. Scratch capacity follows the largest partition. The output
 Bloom filter is sized from input key counts, populated as rows pass and
@@ -320,7 +375,7 @@ sets. The input byte ceiling limits automatic merge work. Peak RAM depends on th
 
 ## Index residency
 
-The default `IndexResidency::Bottommost` keeps only group offsets for
+In the ordinal layout, the default `IndexResidency::Bottommost` keeps only group offsets for
 **one run per nonempty shard**. Gravel selects the highest numbered level
 and, within that level, the oldest run in manifest order. Every other
 run retains full fingerprints. An empty shard has no index. A single
@@ -358,7 +413,8 @@ plus the partition directory and one encoded Elias–Fano partition.
 
 Inspect `db.run_stats().await` or `sharded.run_stats(shard).await?` for
 the oldest-to-newest level sequence, file and row sizes, actual residency
-and group heap capacity. The group capacity in bytes excludes filters,
+and group heap capacity. The `index_bytes` field includes resident
+index allocations and a share of any interleaved filter. The group capacity in bytes excludes filters,
 Elias–Fano directories, page cache and decoded values. With offsets,
 a partition with any short interior group also keeps one byte per group
 for row counts. Dense partitions need just the final count.
@@ -408,7 +464,9 @@ assert_eq!(reopened.get(&"book".into(), 42).await?, Some("page".into()));
   failure may have committed. Reopen after a persistence error and check
   the result before retrying.
 
-**Experimental format.** v2 manifests remain readable. The first tiered
+**Experimental format.** Point-only databases use v4 manifests and v4
+runs. Older versions reject them. Both layouts use the v2 WAL.
+For the ordinal layout, v2 manifests remain readable. The first tiered
 replacement upgrades the manifest to v3 because file IDs no longer imply
 visibility order. Older binaries reject v3. Back up before upgrading.
 The WAL remains v2. Immutable runs may be v2 or v3 independently

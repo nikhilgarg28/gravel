@@ -460,7 +460,7 @@ async fn serve(
                         continue;
                     };
                     if let Some(value) = db.try_resident(&key, hash, ordinal) {
-                        let _ = tx.send(Ok(value));
+                        let _ = tx.send(value);
                         continue;
                     }
                     let permit = permits.clone().acquire_owned().await?;
@@ -565,7 +565,7 @@ async fn read_many(shards: &[Option<Rc<DB>>], work: Vec<Point>) -> GravelResult<
                 continue;
             };
             if let Some(value) = db.try_resident(&p.key, p.hash, p.ordinal) {
-                out.push((p.index, value));
+                out.push((p.index, value?));
             } else {
                 misses.push(async move {
                     let value = db.get_hashed(&p.key, p.hash, p.ordinal).await?;

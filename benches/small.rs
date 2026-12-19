@@ -29,12 +29,64 @@ async fn open(opts: ShardOptions) -> Result<ShardedDB> {
     unsafe { ShardedDB::open_mmap(opts).await }
 }
 
+// Alternate order to compare the incremental publication cost of the
+// row table. Excludes input construction and measures durable updates
+// separately from flushing the preloaded memtable.
+async fn write_trials(size: usize, quick: bool) -> Result<()> {
+    let n = if quick { 4096 } else { 128 << 10 };
+    let rows: Vec<_> = (0..n).map(|i| (key(i), value(i, size))).collect();
+    println!("value_bytes,rows,trial,indexed,updates_ns,flush_ns,run_bytes,point_bytes");
+    let mut modes = [false, true];
+    for trial in 1..=if quick { 1 } else { 6 } {
+        for indexed in modes {
+            let dir = tempfile::tempdir()?;
+            let mut opts =
+                ShardOptions::new(DBOptions::new(dir.path().into(), 4, 128 << 20, 64), 1);
+            opts.shards = 1;
+            opts.io = IoBackend::Positional;
+            opts.db.wal_fsync_interval_ms = None;
+            opts.db.blocks.compression = Compression::Raw;
+            opts.db.blocks.point_index = indexed;
+            let db = open(opts).await?;
+            let mut updates = 0;
+            for part in rows.chunks(8192) {
+                let mut b = WriteBatch::new();
+                for (k, v) in part {
+                    b.set(k.clone(), 0, v.clone(), None);
+                }
+                let start = Instant::now();
+                db.update(b).await?;
+                updates += start.elapsed().as_nanos();
+            }
+            assert!(db.run_stats(0).await?.is_empty());
+            let start = Instant::now();
+            db.flush().await?;
+            let flush = start.elapsed().as_nanos();
+            let runs = db.run_stats(0).await?;
+            assert_eq!(runs.len(), 1);
+            for (k, v) in rows.iter().step_by(4093) {
+                assert_eq!(db.get(k, 0).await?.as_ref(), Some(v));
+            }
+            println!(
+                "{size},{n},{trial},{indexed},{updates},{flush},{},{}",
+                runs[0].file_bytes, runs[0].point_bytes
+            );
+            db.close().await?;
+        }
+        modes.reverse();
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let quick = flag("--quick") || flag("--test");
     let size = if flag("--64") { 64 } else { 256 };
+    if flag("--writes") {
+        return write_trials(size, quick).await;
+    }
     let n = if quick {
         4096
     } else if size == 64 {
@@ -49,6 +101,9 @@ async fn main() -> Result<()> {
     opts.io = IoBackend::Positional;
     opts.shards = 1;
     opts.db.blocks.compression = Compression::Raw;
+    if flag("--indexed") {
+        opts.db.blocks = gravel::BlockOptions::indexed_raw();
+    }
     opts.db.wal_fsync_interval_ms = None;
     if flag("--tiny") {
         opts.db.blocks.target_bytes = 1;
@@ -84,13 +139,14 @@ async fn main() -> Result<()> {
     let runs = db.run_stats(0).await?;
     assert_eq!(runs.len(), 1);
     let file = runs[0].file_bytes;
+    let point_bytes = runs[0].point_bytes;
     db.close().await?;
     let t = Instant::now();
     let db = open(opts).await?;
     let reopen = t.elapsed().as_nanos();
     let client = db.shard(0)?;
     println!(
-        "value_bytes,rows,run_bytes,updates_ns,flush_ns,reopen_ns,trial,path,width,keys,elapsed_ns,keys_s"
+        "value_bytes,rows,run_bytes,updates_ns,flush_ns,reopen_ns,trial,path,width,keys,elapsed_ns,keys_s,point_bytes,owner_loop_ns"
     );
     let mut paths = vec![
         ("owner_inner", queries),
@@ -112,6 +168,7 @@ async fn main() -> Result<()> {
         let expected: Vec<_> = ids.iter().map(|&i| xxh3_64(&value(i, size))).collect();
         for &(path, width) in &paths {
             let mut elapsed = 0;
+            let mut inner = 0;
             for (batch, want) in keys.chunks_exact(width).zip(expected.chunks_exact(width)) {
                 let start = Instant::now();
                 let values: Vec<Option<Bytes>> = match path {
@@ -127,6 +184,7 @@ async fn main() -> Result<()> {
                                 Ok((t.elapsed().as_nanos(), rows))
                             })
                             .await?;
+                        inner += ns;
                         elapsed += if path == "owner_inner" {
                             ns
                         } else {
@@ -160,7 +218,7 @@ async fn main() -> Result<()> {
             if trial > 0 {
                 let rate = queries as u128 * 1_000_000_000 / elapsed;
                 println!(
-                    "{size},{n},{file},{writes},{flush},{reopen},{trial},{path},{width},{queries},{elapsed},{rate}"
+                    "{size},{n},{file},{writes},{flush},{reopen},{trial},{path},{width},{queries},{elapsed},{rate},{point_bytes},{inner}"
                 );
             }
         }

@@ -47,5 +47,7 @@ pub struct RunStats {
     /// Heap capacity for group locating and fingerprint data, excluding
     /// Elias–Fano structures, Bloom filters and page cache.
     pub group_bytes: usize,
+    /// Payload bytes of the optional in-memory row hash table.
+    pub point_bytes: usize,
     pub index: ResidentIndex,
 }

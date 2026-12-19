@@ -28,6 +28,7 @@ pub struct DiskTable {
     data_file: Arc<std::fs::File>,
     mapped: Option<Bytes>,
     mixed: bool,
+    points: Option<Arc<points::Points>>,
     data_len: u64,
 }
 
@@ -41,6 +42,7 @@ pub(crate) enum Build<'a> {
 }
 
 pub(crate) mod batch;
+mod points;
 mod residency;
 use residency::{Index, Scratch};
 mod merge;
@@ -69,6 +71,7 @@ impl DiskTable {
             file_bytes: self.file_bytes,
             row_bytes: (self.row_bytes != u64::MAX).then_some(self.row_bytes),
             group_bytes: self.l1_groups.heap_bytes(),
+            point_bytes: self.points.as_ref().map_or(0, |p| p.bytes()),
             index: self.l1_groups.mode(),
         }
     }
@@ -145,6 +148,7 @@ impl DiskTable {
                     data_file: self.data_file.clone(),
                     mapped: self.mapped.clone(),
                     mixed: self.mixed,
+                    points: self.points.clone(),
                     data_len: self.data_len,
                 }))
             }
@@ -183,7 +187,8 @@ impl DiskTable {
             crate::metrics::record(|m| {
                 m.index_bytes += table.l0_efs.len() * size_of::<EF>()
                     + table.l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
-                    + table.l1_groups.heap_bytes();
+                    + table.l1_groups.heap_bytes()
+                    + table.points.as_ref().map_or(0, |p| p.bytes());
             });
         }
         Ok(table)
@@ -314,6 +319,16 @@ impl DiskTable {
             l0_efs.push(ef);
         }
         drop(buffer);
+        let points = if mmap {
+            points::Points::read(
+                &index_file,
+                &footer,
+                &partition_index_footers,
+                pos_offset - filter_len,
+            )?
+        } else {
+            None
+        };
         let (l1_groups, rows) = Index::read(
             Arc::new(index_file),
             &partition_index_footers,
@@ -353,6 +368,7 @@ impl DiskTable {
                 None
             },
             mixed: footer.version == 3,
+            points,
             data_file,
             data_len,
         })
@@ -403,14 +419,19 @@ impl DiskTable {
 
         // Open data file for L2 writes
         let data_file = tokio::fs::File::create(&temp_data_path).await?;
-        let mut data_writer = BufWriter::new(data_file);
+        // A raw 28-row block of 256-byte values and 32-byte keys exceeds
+        // Tokio's 8 KiB default. Buffer several groups per helper handoff.
+        let mut data_writer = BufWriter::with_capacity(256 << 10, data_file);
 
         // Open index file for L1/L0 writes
         let index_file = tokio::fs::File::create(&temp_index_path).await?;
-        let mut index_writer = BufWriter::new(CheckedIndex {
-            file: index_file,
-            crc: crc32fast::Hasher::new(),
-        });
+        let mut index_writer = BufWriter::with_capacity(
+            64 << 10,
+            CheckedIndex {
+                file: index_file,
+                crc: crc32fast::Hasher::new(),
+            },
+        );
 
         let num_partitions = memtable.num_partitions;
         let mut partition_footers = Vec::with_capacity(num_partitions as usize);
@@ -491,7 +512,9 @@ impl DiskTable {
                     break;
                 }
                 let l2_offset = data_offset;
-                let size = encoder.write(&mut data_writer, &entries).await?;
+                let size = encoder
+                    .write(&mut data_writer, &entries, data_offset)
+                    .await?;
                 data_offset = data_offset
                     .checked_add(size.try_into()?)
                     .context("table exceeds 32-bit offsets")?;
@@ -511,6 +534,13 @@ impl DiskTable {
                     .checked_add(bytes.try_into()?)
                     .and_then(|n| n.checked_add(num_ef_bytes))
                     .context("index too large")?;
+            }
+            if let Some(builder) = &mut encoder.points {
+                let bytes = builder.finish()?;
+                index_offset = index_offset
+                    .checked_add(bytes.len().try_into()?)
+                    .context("index too large")?;
+                index_writer.write_all(&bytes).await?;
             }
             partition_footers.push(PartitionIndexFooter {
                 offset,
@@ -538,7 +568,7 @@ impl DiskTable {
             level,
             row_bytes,
             key_count,
-            blocks.compression,
+            blocks,
         )
         .await?;
 
@@ -604,6 +634,7 @@ const RAW: u8 = 0;
 const ZSTD: u8 = 1;
 
 struct Encoder {
+    points: Option<points::Builder>,
     mode: crate::Compression,
     codec: zstd::bulk::Compressor<'static>,
     plain: Vec<u8>,
@@ -613,6 +644,7 @@ impl Encoder {
     fn new(blocks: crate::BlockOptions) -> anyhow::Result<Self> {
         Ok(Self {
             mode: blocks.compression,
+            points: blocks.point_index.then(points::Builder::default),
             codec: zstd::bulk::Compressor::new(blocks.zstd_level)?,
             plain: Vec::new(),
             compressed: Vec::new(),
@@ -623,11 +655,13 @@ impl Encoder {
         &mut self,
         file: &mut BufWriter<File>,
         entries: &[(Bytes, u64, u64, Value)],
+        offset: u32,
     ) -> anyhow::Result<u64> {
         let buffer = &mut self.plain;
         buffer.clear();
 
-        for (key, _hash, ordinal, value) in entries {
+        for (key, hash, ordinal, value) in entries {
+            let start = buffer.len();
             // key_len: u16
             buffer.extend_from_slice(&(key.len() as u16).to_le_bytes());
             // key_bytes
@@ -655,6 +689,15 @@ impl Encoder {
                     // value_bytes
                     buffer.extend_from_slice(bytes);
                 }
+            }
+            if let Some(points) = &mut self.points {
+                // Absolute position past the outer length, CRC and raw codec.
+                points.push(
+                    *hash,
+                    *ordinal,
+                    u64::from(offset) + 9 + start as u64,
+                    &buffer[start..],
+                )?;
             }
         }
 
@@ -827,7 +870,7 @@ async fn write_footer(
     level: u8,
     row_bytes: u64,
     key_count: u64,
-    compression: crate::Compression,
+    blocks: crate::BlockOptions,
 ) -> anyhow::Result<u64> {
     let mut padding = [0; 57];
     padding[..4].copy_from_slice(b"BLM1");
@@ -837,8 +880,11 @@ async fn write_footer(
     padding[13..21].copy_from_slice(&row_bytes.to_le_bytes());
     padding[21..25].copy_from_slice(b"KEY1");
     padding[25..33].copy_from_slice(&key_count.to_le_bytes());
+    if blocks.point_index {
+        points::Points::mark(&mut padding);
+    }
     let footer = Footer {
-        version: if compression == crate::Compression::Zstd {
+        version: if blocks.compression == crate::Compression::Zstd {
             2
         } else {
             3
@@ -1261,12 +1307,26 @@ impl PartitionIndexFooter {
 }
 
 impl DiskTable {
+    pub(crate) fn point(
+        &self,
+        key: &Bytes,
+        hash: u64,
+        ordinal: u64,
+    ) -> Option<GravelResult<Option<Value>>> {
+        let index = self.points.as_ref()?;
+        let map = self.mapped.as_ref()?;
+        Some(index.get(map, key, hash, ordinal).map_err(Into::into))
+    }
+
     pub(crate) async fn lookup(
         &self,
         key: &Bytes,
         key_hash: u64,
         ordinal: u64,
     ) -> GravelResult<Option<Value>> {
+        if let Some(found) = self.point(key, key_hash, ordinal) {
+            return found;
+        }
         // Compute partition and hash
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.runs += 1);

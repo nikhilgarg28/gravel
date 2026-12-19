@@ -73,8 +73,8 @@ cache.close().await?;
   block. Results
   preserve order, duplicates and misses but can reflect different
   versions. A `WriteBatch` must
-  target one logical shard. Check `shard_for` to partition independent
-  writes. Cross-shard batches fail before any write. Scan endpoints are
+  target one logical shard. Cross-shard `update` calls fail before any
+  write. Use `put_many` for independent writes. Scan endpoints are
   inclusive and limits apply after deletion and expiry checks.
 - **Hot data.** `decoded_cache_bytes` defaults to zero. Set a per-worker
   budget to keep validated groups in a FIFO. Ordinary v7 file reads
@@ -94,9 +94,9 @@ cache.close().await?;
   has its own data and index file pair, even on the same worker. Each
   run keeps a data descriptor open. Compaction never crosses shards.
   Budget for all shards and concurrent builds. Small caches may benefit
-  from fewer shards. Closing publishes even a small active table, so reuse
-  the handle. Share it with `Arc`, stop new work and call `close()` on
-  the owned handle to drain requests, report errors and join the workers.
+  from fewer shards. Share the handle with
+  `Arc` and stop new work before calling `close()` or `shutdown()` on
+  the owned handle.
 - **Resident workloads.** Set `options.io = IoBackend::Inline` to run
   positional reads and decoding directly on each owner. This saves a
   thread handoff on warm reads. A page fault or slow read can stall
@@ -107,6 +107,45 @@ cache.close().await?;
   to `IoBackend::IoUring` to require ring setup or `IoBackend::Positional`
   to force the portable path. Frames of 16 MiB or larger use positional
   reads. WALs, builds and metadata use Tokio file I/O.
+
+## Short-lived CLI processes
+
+```rust
+# use gravel::{DBOptions, ShardOptions, ShardedDB};
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+# let dir = tempfile::tempdir()?;
+let storage = DBOptions::new(dir.path().to_owned(), 4, 2 << 20, 4);
+let mut options = ShardOptions::new(storage, 2);
+options.lazy_open = true;
+let cache = ShardedDB::open(options).await?;
+let hit = cache.get_key(&"artifact".into()).await;
+cache.shutdown().await?;
+let value = hit?;
+# Ok(())
+# }
+```
+
+By default, opening validates and recovers every initialized shard.
+With `lazy_open`, both `open` and [`open_mmap`](#memory-mapped-reads)
+still lock the root, check the layout and start the owners. First access
+to a shard performs recovery, including index verification, mapping when
+enabled, WAL replay and any pending builds. A failed open returns an error
+to the request. Untouched shards can have undetected damage or exceed
+new cache limits until opened.
+
+Concurrent requests share successful recovery. Each owner admits up to
+four shard opens at once. A wide `get_many` overlaps opens within a window.
+A hot lookup skips the open lock. Explicit `flush`, `compact` and
+`trim_to_size` include dormant shards.
+
+Both exit methods drain accepted calls, finish pending builds, report errors
+and join the owners. They only visit opened databases. Choose `shutdown()`
+to sync active WALs and avoid creating tiny runs on every CLI invocation.
+The next access replays those WALs. Choose `close()` to publish the active
+tables as well. A smaller memtable threshold bounds typical replay work at
+the cost of more frequent flushes. A single large batch can exceed it.
+See [lifecycle and read measurements](benches/lifecycle.md).
 
 ## Plain puts and write-once workloads
 
@@ -164,6 +203,61 @@ timestamps. Untouched runs and reopened databases start with data-file
 modification times. Without `cache_limits`, explicit trimming uses these
 file times alone. Automatic per-shard limits still use FIFO. A single
 shard always retires an oldest prefix.
+
+## Batch consistency and conditional writes
+
+| Operation | Scope | Guarantee |
+|---|---|---|
+| `ShardedDB::put_many` | Any plain keys | One independent atomic write per participating shard |
+| `Table::update` | One shard | One atomic WAL batch, including ordinal writes, TTLs and deletes |
+| `get_many` | Independent lookups | Results in input order, possibly from different versions |
+| `read_batch` | One shard | One view and one expiry time, preserving order, duplicates and misses |
+| `cas` / `cas_at` | One plain key / one ordinal | Compare visible bytes and conditionally replace or delete |
+
+```rust
+# use gravel::{DBOptions, ShardOptions, ShardedDB};
+# use bytes::Bytes;
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+# let dir = tempfile::tempdir()?;
+# let mut opts = ShardOptions::new(DBOptions::new(dir.path().into(), 4, 65536, 8), 2);
+# opts.shards = 8;
+# let db = ShardedDB::open(opts).await?;
+db.put_many([("a".into(), "one".into()), ("b".into(), "two".into())]).await?;
+let key = Bytes::from("a");
+let changed = db.cas(key.clone(), Some("one".into()), Some("new".into())).await?;
+assert!(changed);
+let rows = db.read_batch(&[(key.clone(), 0), (key, 1)]).await?;
+assert_eq!(rows, [Some("new".into()), None]);
+# db.close().await?;
+# Ok(())
+# }
+```
+
+`put_many` groups by logical shard, preserves input order within each
+group (last duplicate wins), and waits for every group. On error,
+`PutManyError::failures` maps each failed shard ID to its error. Other
+groups succeeded. Use `shard_for` to associate keys with failures.
+Cancellation can leave only some groups submitted. Check the outcome
+before retrying after cancellation or I/O errors. There is no rollback
+across shards.
+
+On `DB` and `ShardedDB`, CAS compares bytes under the shard writer lock.
+An expected `None` matches absent, deleted or expired entries. An empty
+value is distinct from absence. A replacement of `None` deletes the entry,
+and a new value has no expiry. A mismatch returns `Ok(false)` without
+logging a write. Errors propagate. Include a generation in the value if a
+change away and back must be detected. Normal WAL sync settings apply.
+CAS may hold up other writers during a disk read. Replacing an expiring
+record also excludes new readers during the WAL append.
+
+`DB`, `ShardedDB` and owner-local `ShardReader` expose `read_batch`.
+Use `shard_for` to check placement. A mixed-shard request on `ShardedDB`
+returns `CrossShardBatch`, even on a single worker. The read copies
+in-memory handles under one read lock and pins the immutable runs before
+releasing the lock for disk I/O. Large batches can delay writes during
+capture and keep retired files alive until completion. A snapshot covers
+only that call. Separate reads and writes do not form a transaction.
 
 ## Shard channels and local reads
 

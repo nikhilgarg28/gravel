@@ -91,6 +91,15 @@ impl Value {
         }
     }
 
+    pub(crate) fn into_data_at(self, now: u64) -> Option<Bytes> {
+        match self {
+            Self::Data { bytes, expiry } if expiry.is_none_or(|e| now < u64::from(e.get())) => {
+                Some(bytes)
+            }
+            _ => None,
+        }
+    }
+
     /// Move the owned handle into the reply without a second refcount pair.
     pub(crate) fn into_data(self) -> Option<Bytes> {
         if self.is_expired() {
@@ -127,6 +136,27 @@ pub struct WriteBatch {
 }
 
 impl WriteBatch {
+    pub(crate) fn validate(&self, point_only: bool) -> GravelResult<()> {
+        for (key, ordinal, value) in self.entries() {
+            if point_only && *ordinal != 0 {
+                return Err(crate::GravelError::PointOnly);
+            }
+            if key.len() > u16::MAX as usize || value.size() > u32::MAX as u64 {
+                return Err(anyhow::anyhow!("entry exceeds table format limits").into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replacement(key: Bytes, ordinal: u64, replacement: Option<Bytes>) -> Self {
+        let mut batch = Self::new();
+        match replacement {
+            Some(v) => batch.set(key, ordinal, v, None),
+            None => batch.delete(key, ordinal),
+        }
+        batch
+    }
+
     pub(crate) fn into_entries(self) -> Vec<(Bytes, u64, Value)> {
         self.entries
     }

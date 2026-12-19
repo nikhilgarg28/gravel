@@ -4,7 +4,7 @@ use crate::links::Runs;
 use crate::manifest::ManifestData;
 use crate::memtable::{Memtable, Wal};
 use crate::options::DBOptions;
-use crate::table::{Table, TableId, WriteBatch};
+use crate::table::{Table, TableId, Value, WriteBatch};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use std::collections::{BTreeMap, VecDeque};
@@ -39,6 +39,11 @@ struct Inner {
     builder: Mutex<()>,
     view: RwLock<View>,
     _lock: DirectoryLock,
+}
+
+pub(crate) enum Condition {
+    Always,
+    Matches(Option<Bytes>),
 }
 
 struct Writer {
@@ -120,7 +125,12 @@ impl DB {
     }
 
     pub(crate) async fn lock_directory(dir: &std::path::Path) -> Result<DirectoryLock> {
-        fs::create_dir_all(dir).await?;
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || Self::lock_directory_sync(&dir)).await?
+    }
+
+    pub(crate) fn lock_directory_sync(dir: &std::path::Path) -> Result<DirectoryLock> {
+        std::fs::create_dir_all(dir)?;
         let lock = std::fs::File::options()
             .read(true)
             .write(true)
@@ -324,6 +334,19 @@ impl DB {
         self.0.view.read().await.runs.stats()
     }
 
+    // Called only after the owner has drained foreground requests. Wait for
+    // sealed tables, but leave the active memtable recoverable in its WAL.
+    pub(crate) async fn shutdown(&self) -> GravelResult<()> {
+        self.0.drain().await?;
+        let mut writer = self.0.writer.lock().await;
+        writer.check()?;
+        if writer.wal_bytes != 0 {
+            let result = writer.wal.flush().await;
+            writer.record(result)?;
+        }
+        Ok(())
+    }
+
     /// Sync all prior writes and wait for their publication as immutable tables.
     pub async fn flush(&self) -> GravelResult<()> {
         let db = self.0.clone();
@@ -365,13 +388,20 @@ impl DB {
     #[inline]
     fn materialize(&self, run: &DiskTable, value: crate::Value) -> Option<Bytes> {
         let data = value.into_data();
-        if self.0.track_hits && data.is_some() {
+        if data.is_some() {
+            self.track_hit(run);
+        }
+        data
+    }
+
+    #[inline]
+    fn track_hit(&self, run: &DiskTable) {
+        if self.0.track_hits {
             run.last_use.store(
                 crate::disk::timestamp(std::time::SystemTime::now()),
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        data
     }
 
     // Resolve memory, mapped row indexes and definitive misses without a
@@ -402,6 +432,54 @@ impl DB {
             }
         }
         Some(Ok(None))
+    }
+
+    // Like try_ordered_window, but scatter reads can touch a different
+    // view per point. Pin just the run sets across the two passes. There
+    // are no locks held during mapped row verification.
+    pub(crate) fn try_scatter<'a>(
+        points: impl ExactSizeIterator<Item = (Option<&'a DB>, &'a Bytes, u64, u64, usize)>,
+        out: &mut Vec<(usize, Option<Bytes>)>,
+    ) -> GravelResult<bool> {
+        const WIDTH: usize = crate::disk::batch::WIDTH;
+        assert!(points.len() <= WIDTH);
+        let mut pins = [const { None }; WIDTH];
+        let mut pending = [None; WIDTH];
+        for ((db, key, hash, ordinal, index), (pin, slot)) in
+            points.zip(pins.iter_mut().zip(pending.iter_mut()))
+        {
+            let Some(db) = db else { return Ok(false) };
+            let Ok(view) = db.0.view.try_read() else {
+                return Ok(false);
+            };
+            if let Some(value) = view.memory(key, hash, ordinal) {
+                out.push((index, value.into_data()));
+                continue;
+            }
+            let runs = pin.insert(view.runs.clone());
+            drop(view);
+            for run in runs.candidates(hash) {
+                match run.row_probe(hash, ordinal) {
+                    None => return Ok(false),
+                    Some(None) => continue,
+                    Some(Some(hit)) => {
+                        hit.prefetch();
+                        *slot = Some((db, key, ordinal, index, run, hit));
+                        break;
+                    }
+                }
+            }
+            if slot.is_none() {
+                out.push((index, None));
+            }
+        }
+        for (db, key, ordinal, index, run, hit) in pending.into_iter().flatten() {
+            let Some(value) = hit.read(key, ordinal)? else {
+                return Ok(false);
+            };
+            out.push((index, db.materialize(run, value)));
+        }
+        Ok(true)
     }
 
     // Resolve a bounded window in two passes. Stage only the newest
@@ -475,6 +553,68 @@ impl DB {
             }
         }
         Ok(None)
+    }
+
+    // Resolve against exactly the runs captured with the memtables.
+    // Return markers too: a hidden row still stops the search.
+    async fn lookup_pinned<'a>(
+        runs: &'a Runs,
+        key: &Bytes,
+        hash: u64,
+        ordinal: u64,
+    ) -> GravelResult<Option<(&'a DiskTable, Value)>> {
+        for run in runs.candidates(hash) {
+            if let Some(value) = run.lookup(key, hash, ordinal).await? {
+                return Ok(Some((run, value)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read one shard at one instant, including TTLs. Preserves input
+    /// order, duplicates and misses. No read lock is held over disk I/O.
+    pub async fn read_batch(&self, points: &[(Bytes, u64)]) -> GravelResult<Vec<Option<Bytes>>> {
+        if self.0.point_only && points.iter().any(|p| p.1 != 0) {
+            return Err(GravelError::PointOnly);
+        }
+        let mut out = Vec::with_capacity(points.len());
+        let mut missing = Vec::new();
+        let (runs, now) = {
+            let view = self.0.view.read().await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            for (index, (key, ord)) in points.iter().enumerate() {
+                let hash = crate::utils::hash(key);
+                match view.memory(key, hash, *ord) {
+                    Some(v) => out.push(v.into_data_at(now)),
+                    None => {
+                        out.push(None);
+                        missing.push((index, hash));
+                    }
+                }
+            }
+            (view.runs.clone(), now)
+        };
+        // Keep one snapshot across every I/O window. Share block reads
+        // without holding up writers while the disk is busy.
+        for window in missing.chunks(crate::disk::batch::WIDTH) {
+            let reads = window.iter().map(|&(index, hash)| {
+                let (key, ord) = &points[index];
+                Self::lookup_pinned(&runs, key, hash, *ord)
+            });
+            let rows = crate::disk::batch::drive(futures::future::try_join_all(reads)).await?;
+            for (&(index, _), row) in window.iter().zip(rows) {
+                if let Some((run, v)) = row {
+                    out[index] = v.into_data_at(now);
+                    if out[index].is_some() {
+                        self.track_hit(run);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Both endpoints are inclusive. Resolve shadowing before applying the limit.
@@ -785,20 +925,75 @@ impl Table for DB {
         if batch.is_empty() {
             return Ok(());
         }
-        for (key, ordinal, value) in batch.entries() {
-            if self.0.point_only && *ordinal != 0 {
-                return Err(GravelError::PointOnly);
-            }
-            if key.len() > u16::MAX as usize || value.size() > u32::MAX as u64 {
-                return Err(anyhow::anyhow!("entry exceeds table format limits").into());
-            }
-        }
+        self.commit(batch, Condition::Always).await.map(|_| ())
+    }
+}
+
+impl DB {
+    /// Replace a plain key if its value equals expected. None means
+    /// absence for expected and deletion for replacement.
+    pub async fn cas(
+        &self,
+        key: Bytes,
+        expected: Option<Bytes>,
+        replacement: Option<Bytes>,
+    ) -> GravelResult<bool> {
+        self.cas_at(key, 0, expected, replacement).await
+    }
+
+    /// Compare a single (key, ordinal) under the same writer lock as
+    /// update. A mismatch returns false without appending a WAL frame.
+    pub async fn cas_at(
+        &self,
+        key: Bytes,
+        ordinal: u64,
+        expected: Option<Bytes>,
+        replacement: Option<Bytes>,
+    ) -> GravelResult<bool> {
+        self.commit(
+            WriteBatch::replacement(key, ordinal, replacement),
+            Condition::Matches(expected),
+        )
+        .await
+    }
+
+    pub(crate) async fn commit(&self, batch: WriteBatch, guard: Condition) -> GravelResult<bool> {
+        batch.validate(self.0.point_only)?;
         let db = self.0.clone();
         // Once submitted, a caller dropping its future cannot strand a partial
         // WAL append or a half-applied rotation in a still-live database.
         tokio::spawn(async move {
             let mut writer = db.writer.lock().await;
             writer.check()?;
+            // The writer serializes all view changes. Only expiring
+            // records can change visibility while the WAL is in flight.
+            let mut fenced = None;
+            if let Condition::Matches(expected) = guard {
+                let (key, ordinal, _) = &batch.entries()[0];
+                let hash = crate::utils::hash(key);
+                let (memory, runs) = {
+                    let view = db.view.read().await;
+                    (view.memory(key, hash, *ordinal), view.runs.clone())
+                };
+                let current = match memory {
+                    Some(v) => Some(v),
+                    None => Self::lookup_pinned(&runs, key, hash, *ordinal)
+                        .await?
+                        .map(|(_, v)| v),
+                };
+                if matches!(
+                    current,
+                    Some(Value::Data {
+                        expiry: Some(_),
+                        ..
+                    })
+                ) {
+                    fenced = Some(db.view.write().await);
+                }
+                if current.and_then(Value::into_data) != expected {
+                    return Ok(false);
+                }
+            }
             let opts = &writer.manifest.options;
             if writer.pending.len() + 1 >= opts.max_memtables {
                 return Err(GravelError::WritesThrottled {
@@ -811,7 +1006,13 @@ impl Table for DB {
             writer.wal_bytes += bytes;
             // The WAL has consumed the batch. Transfer ownership without
             // promoting unique Bytes buffers to shared allocations.
-            db.view.write().await.active.apply(batch.into_entries());
+            {
+                let mut view = match fenced {
+                    Some(view) => view,
+                    None => db.view.write().await,
+                };
+                view.active.apply(batch.into_entries());
+            }
             if writer.wal_bytes >= threshold {
                 let result = writer.seal(&db.view).await;
                 writer.record(result)?;
@@ -824,7 +1025,7 @@ impl Table for DB {
                     }));
                 }
             }
-            Ok(())
+            Ok(true)
         })
         .await
         .map_err(anyhow::Error::from)?

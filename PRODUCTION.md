@@ -72,8 +72,9 @@ has additional requirements. The following are proposed release gates.
   WAL sync permits recent data loss on power failure. Setting
   `wal_fsync_interval_ms = None` syncs before acknowledgement. Validate
   both modes with crash and filesystem fault tests on supported platforms.
-  A write batch is atomic within one shard. A multi-key read does not
-  provide a common snapshot.
+  A write batch is atomic within one shard. Use `read_batch`
+  for a single-shard snapshot. Ordinary `get_many` reads and cross-shard
+  `put_many` groups are independent.
 - Stabilize the file format, bound decoding of damaged input, provide
   backup, restore and upgrade tooling, and verify rollback from a failed
   migration. An optional daemon also needs a versioned protocol, client

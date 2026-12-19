@@ -1,22 +1,27 @@
 //! Stable key placement over a configurable set of single-owner threads.
 use crate::IoBackend;
+use crate::db::Condition;
 use crate::{DB, DBOptions, GravelError, GravelResult, Table, TableId, WriteBatch, utils};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use clockworker::{Executor, ExecutorBuilder};
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use tokio::fs;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+mod batches;
+pub use batches::PutManyError;
 mod client;
 mod trim;
 mod wake;
 pub use client::{ShardClient, ShardReader};
-type LocalRead =
-    Box<dyn FnOnce(Option<Rc<DB>>) -> futures::future::LocalBoxFuture<'static, ()> + Send>;
+type LocalRead = Box<
+    dyn FnOnce(GravelResult<Option<Rc<DB>>>) -> futures::future::LocalBoxFuture<'static, ()> + Send,
+>;
 
 const FOREGROUND: u8 = 0;
 const BACKGROUND: u8 = 1;
@@ -54,6 +59,9 @@ pub(crate) fn background<T: Send + 'static>(
 pub struct ShardOptions {
     /// Root directory and per-shard settings, including any cache limits.
     pub db: DBOptions,
+    /// Defer per-shard validation and recovery to first use. Root locking
+    /// and layout checks always run during open. Defaults to eager recovery.
+    pub lazy_open: bool,
     pub io: IoBackend,
     /// Decoded block payload budget per worker, zero by default. Returned
     /// values share their blocks and may outlive eviction from this cache.
@@ -70,6 +78,7 @@ impl ShardOptions {
     pub fn new(db: DBOptions, workers: usize) -> Self {
         Self {
             db,
+            lazy_open: false,
             io: IoBackend::Auto,
             decoded_cache_bytes: 0,
             shards: 256,
@@ -95,7 +104,7 @@ enum Request {
     Many(Vec<Point>, Reply<Matches>),
     Get(Bytes, u64, u64, Reply<Option<Bytes>>),
     Scan(Bytes, u64, u64, Option<usize>, Reply<Vec<(u64, Bytes)>>),
-    Update(WriteBatch, Reply<()>),
+    Update(WriteBatch, Condition, Reply<bool>),
     Maintain { compact: bool, reply: Reply<()> },
 }
 
@@ -111,6 +120,7 @@ pub struct ShardedDB {
     shards: usize,
     workers: Vec<Worker>,
     backends: Vec<IoBackend>,
+    wal_only: Arc<AtomicBool>,
 }
 
 fn shard_for_hash(hash: u64, count: usize) -> usize {
@@ -118,6 +128,31 @@ fn shard_for_hash(hash: u64, count: usize) -> usize {
     // partition or the Bloom word within that shard.
     let mixed = hash.wrapping_mul(0x9e3779b97f4a7c15);
     ((mixed as u128 * count as u128) >> 64) as usize
+}
+
+fn lock_root(dir: &std::path::Path, layout: &str) -> Result<crate::db::DirectoryLock> {
+    use std::fs;
+    let lock = DB::lock_directory_sync(dir)?;
+    let path = dir.join("SHARDS");
+    match fs::read_to_string(&path) {
+        Ok(found) => ensure!(found == layout, "shard layout mismatch"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            for entry in fs::read_dir(dir)? {
+                ensure!(
+                    matches!(entry?.file_name().to_str(), Some("LOCK" | "SHARDS.tmp")),
+                    "sharded store needs an empty directory or an existing layout"
+                );
+            }
+            let tmp = dir.join("SHARDS.tmp");
+            fs::write(&tmp, layout)?;
+            fs::File::open(&tmp)?.sync_all()?;
+            fs::rename(tmp, path)?;
+            #[cfg(unix)]
+            fs::File::open(dir)?.sync_all()?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(lock)
 }
 
 impl ShardedDB {
@@ -144,9 +179,7 @@ impl ShardedDB {
             (1..=65536).contains(&options.queue_depth),
             "invalid queue depth"
         );
-        let dir = &options.db.data_dir;
-        let lock = Arc::new(DB::lock_directory(dir).await?);
-        let path = dir.join("SHARDS");
+        let dir = options.db.data_dir.clone();
         let layout = format!(
             "{} {} {}\n",
             if options.db.point_only {
@@ -157,44 +190,29 @@ impl ShardedDB {
             options.shards,
             options.db.num_partitions
         );
-        if fs::try_exists(&path).await? {
-            ensure!(
-                fs::read_to_string(path).await? == layout,
-                "shard layout mismatch"
-            );
-        } else {
-            let mut entries = fs::read_dir(dir).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                ensure!(
-                    matches!(entry.file_name().to_str(), Some("LOCK" | "SHARDS.tmp")),
-                    "sharded store needs an empty directory or an existing layout"
-                );
-            }
-            let tmp = dir.join("SHARDS.tmp");
-            fs::write(&tmp, layout).await?;
-            fs::File::open(&tmp).await?.sync_all().await?;
-            fs::rename(tmp, path).await?;
-            #[cfg(unix)]
-            fs::File::open(dir).await?.sync_all().await?;
-        }
+        // One trip to the blocking pool. Cancellation during initialization
+        // cannot release the lock before the layout rename is complete.
+        let lock = Arc::new(tokio::task::spawn_blocking(move || lock_root(&dir, &layout)).await??);
 
         let mut db = Self {
             point_only: options.db.point_only,
             shards: options.shards,
             workers: Vec::new(),
             backends: Vec::new(),
+            wal_only: Arc::new(AtomicBool::new(false)),
         };
         let mut startup = Vec::new();
         for id in 0..options.workers {
             let (tx, rx) = mpsc::channel(options.queue_depth);
             let (ready, started) = oneshot::channel();
             let guard = lock.clone();
+            let wal_only = db.wal_only.clone();
             let config = options.clone();
             let thread = thread::Builder::new()
                 .name(format!("gravel-{id}"))
                 .spawn(move || {
                     let _lock = guard;
-                    config.io.run(serve(id, config, rx, ready))
+                    config.io.run(serve(id, config, rx, ready, wal_only))
                 });
             match thread {
                 Ok(thread) => db.workers.push(Worker { tx, thread }),
@@ -349,6 +367,14 @@ impl ShardedDB {
         Ok(())
     }
 
+    /// Drain accepted calls, finish pending builds, sync active WALs and
+    /// join all owners. Leaves small writes for replay on the next open.
+    /// Like [Self::close], never opens untouched shards.
+    pub async fn shutdown(self) -> Result<()> {
+        self.wal_only.store(true, Ordering::Release);
+        self.close().await
+    }
+
     /// Drain accepted calls, flush each open shard and join the owner threads.
     pub async fn close(self) -> Result<()> {
         let joins: Vec<_> = self.workers.into_iter().map(|w| w.thread).collect();
@@ -383,7 +409,9 @@ impl Table for ShardedDB {
         {
             return Err(GravelError::CrossShardBatch);
         }
-        self.call(shard, |tx| Request::Update(batch, tx)).await
+        self.call(shard, |tx| Request::Update(batch, Condition::Always, tx))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -414,11 +442,99 @@ async fn open_shard(opts: DBOptions, create: bool) -> Result<Option<Rc<DB>>> {
     Ok(Some(db))
 }
 
+// Single owner. Once published, a DB stays in its slot until exit. Only
+// first access and creation after a cached miss need the async lock.
+struct Slot {
+    db: OnceCell<Rc<DB>>,
+    absent: Cell<bool>,
+    opening: tokio::sync::Mutex<()>,
+    recovery: Rc<Semaphore>,
+    config: Rc<DBOptions>,
+    shard: usize,
+}
+
+impl Slot {
+    fn needs_open(&self, create: bool) -> bool {
+        self.db.get().is_none() && (create || !self.absent.get())
+    }
+
+    async fn resolve(&self, create: bool) -> GravelResult<Option<&Rc<DB>>> {
+        if self.needs_open(create) {
+            // Keep recovery state out of hot read futures.
+            Box::pin(self.load(create)).await?;
+        }
+        Ok(self.db.get())
+    }
+
+    async fn load(&self, create: bool) -> GravelResult<()> {
+        let _guard = self.opening.lock().await;
+        if !self.needs_open(create) {
+            return Ok(());
+        }
+        let _permit = self
+            .recovery
+            .acquire()
+            .await
+            .expect("owner semaphore is never closed");
+        let mut opts = (*self.config).clone();
+        opts.data_dir.push(format!("shard-{:05}", self.shard));
+        match open_shard(opts, create)
+            .await
+            .with_context(|| format!("opening shard {}", self.shard))?
+        {
+            Some(db) => assert!(self.db.set(db).is_ok()),
+            None => self.absent.set(true),
+        }
+        Ok(())
+    }
+
+    async fn run(&self, op: Request) {
+        let create = matches!(
+            op,
+            Request::Update(_, Condition::Always | Condition::Matches(None), _)
+        );
+        let db = self.resolve(create).await;
+        match op {
+            Request::Local(run) => run(db.map(|d| d.cloned())).await,
+            Request::Get(key, hash, ordinal, tx) => {
+                let _ = tx.send(match db {
+                    Ok(Some(db)) => db.get_hashed(&key, hash, ordinal).await,
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                });
+            }
+            Request::Stats(tx) => {
+                let _ = tx.send(match db {
+                    Ok(Some(db)) => Ok(db.run_stats().await),
+                    Ok(None) => Ok(vec![]),
+                    Err(e) => Err(e),
+                });
+            }
+            Request::Scan(k, min, max, limit, tx) => {
+                let _ = tx.send(match db {
+                    Ok(Some(db)) => db.scan(&k, min, max, limit).await,
+                    Ok(None) => Ok(vec![]),
+                    Err(e) => Err(e),
+                });
+            }
+            Request::Update(b, condition, tx) => {
+                let _ = tx.send(match db {
+                    Ok(Some(db)) => db.commit(b, condition).await,
+                    Ok(None) => Ok(false), // expected a present value
+                    Err(e) => Err(e),
+                });
+            }
+            Request::Many(..) | Request::Trim(_) | Request::Maintain { .. } => unreachable!(),
+        }
+    }
+}
+
 async fn serve(
     id: usize,
     options: ShardOptions,
     mut rx: mpsc::Receiver<(usize, Request)>,
     ready: oneshot::Sender<IoBackend>,
+    wal_only: Arc<AtomicBool>,
 ) -> Result<()> {
     crate::block_cache::configure(options.decoded_cache_bytes);
     let executor = ExecutorBuilder::new()
@@ -431,21 +547,26 @@ async fn serve(
     OWNER.with(|slot| *slot.borrow_mut() = Some((Rc::downgrade(&executor), remote.clone())));
     let foreground = executor.queue(FOREGROUND).unwrap();
     let permits = Arc::new(Semaphore::new(options.queue_depth));
-    let config = |shard: usize| {
-        let mut db = options.db.clone();
-        db.data_dir.push(format!("shard-{shard:05}"));
-        db
-    };
+    // Bound simultaneous WAL replays even with many wide batches in flight.
+    let recovery = Rc::new(Semaphore::new(4));
+    let mapped = options.db.mmap && !options.db.point_only;
+    let config = Rc::new(options.db);
     let mut shards = Vec::new();
     for shard in (id..options.shards).step_by(options.workers) {
-        let opts = config(shard);
-        // Recover existing shards eagerly. A miss on an unused shard needs no files.
-        let db = open_shard(opts, false)
-            .await
-            .with_context(|| format!("opening shard {shard}"))?;
-        shards.push(db);
+        let slot = Slot {
+            db: OnceCell::new(),
+            absent: Cell::new(false),
+            opening: tokio::sync::Mutex::new(()),
+            recovery: recovery.clone(),
+            config: config.clone(),
+            shard,
+        };
+        if !options.lazy_open {
+            slot.resolve(false).await?;
+        }
+        shards.push(slot);
     }
-    let mut shards = Rc::new(shards);
+    let shards = Rc::new(shards);
     if ready.send(IoBackend::current()).is_err() {
         return Ok(());
     }
@@ -466,11 +587,19 @@ async fn serve(
                         let compact =
                             matches!(next, Some((_, Request::Maintain { compact: true, .. })));
                         let mut outcome = Ok(());
-                        for db in shards.iter().flatten() {
-                            outcome = outcome.and(if compact {
-                                db.compact().await
+                        let shutdown = next.is_none() && wal_only.load(Ordering::Acquire);
+                        for slot in shards.iter() {
+                            let db = if next.is_none() {
+                                Ok(slot.db.get())
                             } else {
-                                db.flush().await
+                                slot.resolve(false).await
+                            };
+                            outcome = outcome.and(match db {
+                                Ok(Some(db)) if shutdown => db.shutdown().await,
+                                Ok(Some(db)) if compact => db.compact().await,
+                                Ok(Some(db)) => db.flush().await,
+                                Ok(None) => Ok(()),
+                                Err(e) => Err(e),
                             });
                         }
                         if let Some((_, Request::Maintain { reply, .. })) = next {
@@ -482,98 +611,29 @@ async fn serve(
                     Some(other) => other,
                 };
                 let slot = shard / options.workers;
-                if let Request::Get(key, hash, ordinal, tx) = op {
-                    let Some(db) = &shards[slot] else {
-                        let _ = tx.send(Ok(None));
-                        continue;
+                if let Request::Get(key, hash, ordinal, _) = &op {
+                    let entry = &shards[slot];
+                    let result = match entry.db.get() {
+                        Some(db) => db.try_resident(key, *hash, *ordinal),
+                        None if entry.absent.get() => Some(Ok(None)),
+                        None => None,
                     };
-                    if let Some(value) = db.try_resident(&key, hash, ordinal) {
+                    if let Some(value) = result
+                        && let Request::Get(.., tx) = op
+                    {
                         let _ = tx.send(value);
                         continue;
                     }
-                    let permit = permits.clone().acquire_owned().await?;
-                    let db = db.clone();
-                    drop(foreground.spawn(wake::local(
-                        async move {
-                            let _permit = permit;
-                            let _ = tx.send(db.get_hashed(&key, hash, ordinal).await);
-                        },
-                        remote.clone(),
-                    )));
-                    continue;
                 }
                 let permit = permits.clone().acquire_owned().await?;
-                if let Request::Local(run) = op {
-                    let db = shards[slot].clone();
-                    drop(foreground.spawn(wake::local(
-                        async move {
-                            let _permit = permit;
-                            run(db).await;
-                        },
-                        remote.clone(),
-                    )));
-                    continue;
-                }
-                if let Request::Many(points, tx) = op {
-                    let snapshot = shards.clone();
-                    drop(foreground.spawn(wake::local(
-                        async move {
-                            let _permit = permit;
-                            let _ = tx.send(read_many(&snapshot, points).await);
-                        },
-                        remote.clone(),
-                    )));
-                    continue;
-                }
-                if shards[slot].is_none() {
-                    match op {
-                        Request::Stats(tx) => {
-                            let _ = tx.send(Ok(vec![]));
-                            continue;
-                        }
-                        Request::Scan(_, _, _, _, tx) => {
-                            let _ = tx.send(Ok(vec![]));
-                            continue;
-                        }
-                        Request::Update(_, _) => match open_shard(config(shard), true).await {
-                            Ok(db) => Rc::make_mut(&mut shards)[slot] = db,
-                            Err(err) => {
-                                if let Request::Update(_, tx) = op {
-                                    let _ = tx.send(Err(err.into()));
-                                }
-                                continue;
-                            }
-                        },
-                        Request::Local(_)
-                        | Request::Many(..)
-                        | Request::Get(..)
-                        | Request::Trim(_)
-                        | Request::Maintain { .. } => {
-                            unreachable!()
-                        }
-                    }
-                }
-                let db = shards[slot].as_ref().unwrap().clone();
+                let shards = shards.clone();
                 drop(foreground.spawn(wake::local(
                     async move {
                         let _permit = permit;
-                        match op {
-                            Request::Stats(tx) => {
-                                let _ = tx.send(Ok(db.run_stats().await));
-                            }
-                            Request::Scan(k, min, max, limit, tx) => {
-                                let _ = tx.send(db.scan(&k, min, max, limit).await);
-                            }
-                            Request::Update(b, tx) => {
-                                let _ = tx.send(db.update(b).await);
-                            }
-                            Request::Local(_)
-                            | Request::Many(..)
-                            | Request::Get(..)
-                            | Request::Trim(_)
-                            | Request::Maintain { .. } => {
-                                unreachable!()
-                            }
+                        if let Request::Many(points, tx) = op {
+                            let _ = tx.send(read_many(&shards, points, mapped).await);
+                        } else {
+                            shards[slot].run(op).await;
                         }
                     },
                     remote.clone(),
@@ -583,14 +643,48 @@ async fn serve(
         .await
 }
 
-async fn read_many(shards: &[Option<Rc<DB>>], work: Vec<Point>) -> GravelResult<Matches> {
+async fn read_many(shards: &[Slot], work: Vec<Point>, mapped: bool) -> GravelResult<Matches> {
     let mut out = Vec::with_capacity(work.len());
     // Keep the fast path allocation-free for resident lookups. Bound
     // outstanding disk probes independently of the caller's batch width.
     for window in work.chunks(crate::disk::batch::WIDTH) {
+        if mapped && window.len() > 1 {
+            let start = out.len();
+            let points = window.iter().map(|p| {
+                (
+                    shards[p.slot].db.get().map(Rc::as_ref),
+                    &p.key,
+                    p.hash,
+                    p.ordinal,
+                    p.index,
+                )
+            });
+            if DB::try_scatter(points, &mut out)? {
+                if out.len() % 64 == 0 {
+                    clockworker::yield_maybe().await;
+                }
+                continue;
+            }
+            // An unopened shard, unsupported layout or tag collision
+            // needs the ordinary path. Discard any partial window first.
+            out.truncate(start);
+        }
         let mut misses = Vec::new();
         for p in window {
-            let Some(db) = &shards[p.slot] else {
+            let slot = &shards[p.slot];
+            if slot.needs_open(false) {
+                // Finish all started recoveries even if a peer fails. Dropping
+                // an open midway could interrupt manifest publication.
+                let cold = window
+                    .iter()
+                    .map(|p| &shards[p.slot])
+                    .filter(|s| s.needs_open(false))
+                    .map(|s| s.resolve(false));
+                for result in futures::future::join_all(cold).await {
+                    result?;
+                }
+            }
+            let Some(db) = slot.db.get() else {
                 out.push((p.index, None));
                 continue;
             };

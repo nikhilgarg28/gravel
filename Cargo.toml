@@ -89,3 +89,7 @@ harness = false
 [[bench]]
 name = "memtables"
 harness = false
+
+[[bench]]
+name = "lifecycle"
+harness = false

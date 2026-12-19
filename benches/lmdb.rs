@@ -123,6 +123,16 @@ fn parallel(
     Ok((times, (end - start).as_nanos()))
 }
 
+async fn open(opts: ShardOptions) -> Result<ShardedDB> {
+    if std::env::args().any(|s| s == "--mmap") {
+        // SAFETY: this benchmark owns a private temporary directory. No
+        // published data file is ever modified or truncated in place.
+        unsafe { ShardedDB::open_mmap(opts).await }
+    } else {
+        ShardedDB::open(opts).await
+    }
+}
+
 async fn run(size: usize, quick: bool) -> Result<()> {
     let concurrent = std::env::args().any(|s| s == "--parallel");
     let n = if quick { 256 } else { (320 << 20) / size };
@@ -141,9 +151,15 @@ async fn run(size: usize, quick: bool) -> Result<()> {
         opts.db.blocks = gravel::BlockOptions {
             target_bytes: usize::MAX,
             zstd_level: 3,
+            ..Default::default()
         };
     }
     for arg in std::env::args() {
+        match arg.as_str() {
+            "--raw" => opts.db.blocks.compression = gravel::Compression::Raw,
+            "--adaptive" => opts.db.blocks.compression = gravel::Compression::Adaptive,
+            _ => {}
+        }
         if let Some(bytes) = arg.strip_prefix("--block-bytes=") {
             opts.db.blocks.target_bytes = bytes.parse()?;
         }
@@ -155,7 +171,7 @@ async fn run(size: usize, quick: bool) -> Result<()> {
         "Gravel {:?}, {:?}, parallel={concurrent}",
         opts.io, opts.db.blocks
     );
-    let db = ShardedDB::open(opts.clone()).await?;
+    let db = open(opts.clone()).await?;
     let path = dir.path().join("lmdb");
     std::fs::create_dir(&path)?;
     let env = Environment::new().set_map_size(2usize << 30).open(&path)?;
@@ -183,7 +199,7 @@ async fn run(size: usize, quick: bool) -> Result<()> {
         }
     }
     db.close().await?;
-    let db = ShardedDB::open(opts).await?;
+    let db = open(opts).await?;
     let mut files = 0;
     let mut groups = 0;
     for shard in 0..16 {
@@ -284,6 +300,7 @@ async fn flush_sweep(quick: bool) -> Result<()> {
             opts.blocks = gravel::BlockOptions {
                 target_bytes: target << 10,
                 zstd_level: level,
+                ..Default::default()
             };
             let db = gravel::DB::open(opts).await?;
             for chunk in rows.chunks(1024) {

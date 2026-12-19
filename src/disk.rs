@@ -26,6 +26,8 @@ pub struct DiskTable {
     l0_efs: Arc<[EF]>,
     l1_groups: Index,
     data_file: Arc<std::fs::File>,
+    mapped: Option<Bytes>,
+    mixed: bool,
     data_len: u64,
 }
 
@@ -54,6 +56,7 @@ impl DiskTable {
             id,
             dir,
             crate::IndexResidency::Offsets { min_level: 0 },
+            false,
             false,
         )
         .await
@@ -84,7 +87,14 @@ impl DiskTable {
             },
             (policy, _) => policy,
         };
-        Self::open_with_index(id, options.data_dir.clone(), policy, options.link_runs).await
+        Self::open_with_index(
+            id,
+            options.data_dir.clone(),
+            policy,
+            options.link_runs,
+            options.mmap,
+        )
+        .await
     }
 
     pub(crate) async fn open_for_db(
@@ -98,7 +108,14 @@ impl DiskTable {
             IndexResidency::Bottommost => IndexResidency::Full,
             policy => policy,
         };
-        Self::open_with_index(id, options.data_dir.clone(), policy, options.link_runs).await
+        Self::open_with_index(
+            id,
+            options.data_dir.clone(),
+            policy,
+            options.link_runs,
+            options.mmap,
+        )
+        .await
     }
 
     /// Build a replacement for a changed role without touching the
@@ -126,6 +143,8 @@ impl DiskTable {
                     l0_efs: self.l0_efs.clone(),
                     l1_groups,
                     data_file: self.data_file.clone(),
+                    mapped: self.mapped.clone(),
+                    mixed: self.mixed,
                     data_len: self.data_len,
                 }))
             }
@@ -137,6 +156,7 @@ impl DiskTable {
                     options.data_dir.clone(),
                     crate::IndexResidency::Full,
                     false,
+                    options.mmap,
                 )
                 .await?;
                 Ok(Some(table))
@@ -150,9 +170,10 @@ impl DiskTable {
         dir: PathBuf,
         policy: crate::IndexResidency,
         link_runs: bool,
+        mmap: bool,
     ) -> anyhow::Result<Self> {
         let table =
-            tokio::task::spawn_blocking(move || Self::read_index(id, dir, policy, link_runs))
+            tokio::task::spawn_blocking(move || Self::read_index(id, dir, policy, link_runs, mmap))
                 .await??;
         #[cfg(feature = "bench-metrics")]
         {
@@ -173,6 +194,7 @@ impl DiskTable {
         dir: PathBuf,
         policy: crate::IndexResidency,
         link_runs: bool,
+        mmap: bool,
     ) -> anyhow::Result<Self> {
         let index_file = std::fs::File::open(dir.join(format!("{}.index.grvl", id.as_u64())))?;
         let index_len = index_file.metadata()?.len();
@@ -207,7 +229,7 @@ impl DiskTable {
 
         // Read partition positions array
         ensure!(
-            footer.version == 2 && footer.num_partitions > 0,
+            matches!(footer.version, 2 | 3) && footer.num_partitions > 0,
             "unsupported index format"
         );
         let pos_offset = footer.partition_pos_offset as usize;
@@ -320,6 +342,17 @@ impl DiskTable {
             num_partitions,
             l0_efs: l0_efs.into(),
             l1_groups,
+            mapped: if mmap && data_len != 0 {
+                // SAFETY: open_mmap requires exclusive control of the files.
+                // Gravel writes new temporary files, atomically renames them
+                // and only unlinks old runs. Bytes owns the read-only mapping.
+                Some(Bytes::from_owner(unsafe {
+                    memmap2::Mmap::map(&*data_file)?
+                }))
+            } else {
+                None
+            },
+            mixed: footer.version == 3,
             data_file,
             data_len,
         })
@@ -393,7 +426,7 @@ impl DiskTable {
         let mut filter = crate::links::FilterBuilder::new(bound)?;
         let mut sigs = Vec::new();
         let mut entries = Vec::with_capacity(28);
-        let mut encoder = Encoder::new(blocks.zstd_level)?;
+        let mut encoder = Encoder::new(blocks)?;
 
         for partition in 0..num_partitions {
             let offset = index_offset;
@@ -505,6 +538,7 @@ impl DiskTable {
             level,
             row_bytes,
             key_count,
+            blocks.compression,
         )
         .await?;
 
@@ -564,17 +598,22 @@ impl tokio::io::AsyncWrite for CheckedIndex {
     }
 }
 
-// One Zstd context and two reusable buffers per builder. Keep the v2
-// length, CRC and standard Zstd frame layout for every compression level.
+// v2 payloads are Zstandard frames. v3 prefixes each payload with a
+// checksummed codec byte, retaining the length + CRC outer envelope.
+const RAW: u8 = 0;
+const ZSTD: u8 = 1;
+
 struct Encoder {
+    mode: crate::Compression,
     codec: zstd::bulk::Compressor<'static>,
     plain: Vec<u8>,
     compressed: Vec<u8>,
 }
 impl Encoder {
-    fn new(level: i32) -> anyhow::Result<Self> {
+    fn new(blocks: crate::BlockOptions) -> anyhow::Result<Self> {
         Ok(Self {
-            codec: zstd::bulk::Compressor::new(level)?,
+            mode: blocks.compression,
+            codec: zstd::bulk::Compressor::new(blocks.zstd_level)?,
             plain: Vec::new(),
             compressed: Vec::new(),
         })
@@ -621,14 +660,36 @@ impl Encoder {
 
         let compressed = &mut self.compressed;
         compressed.clear();
-        compressed.try_reserve_exact(zstd::zstd_safe::compress_bound(buffer.len()))?;
-        self.codec.compress_to_buffer(buffer, compressed)?;
-
-        // Write compressed size (u32) then compressed data
-        file.write_u32_le(u32::try_from(compressed.len())?).await?;
-        file.write_u32_le(crc32fast::hash(compressed)).await?;
-        file.write_all(compressed).await?;
-        let size = 8 + compressed.len() as u64;
+        use crate::Compression;
+        if self.mode != Compression::Raw {
+            compressed.try_reserve_exact(zstd::zstd_safe::compress_bound(buffer.len()))?;
+            self.codec.compress_to_buffer(buffer, compressed)?;
+        }
+        let raw = self.mode == Compression::Raw
+            || (self.mode == Compression::Adaptive
+                && compressed.len() > buffer.len() - buffer.len().div_ceil(8));
+        let (codec, payload) = if raw {
+            (RAW, &buffer[..])
+        } else {
+            (ZSTD, &compressed[..])
+        };
+        let prefix = [codec];
+        let tag = if self.mode == Compression::Zstd {
+            &[][..]
+        } else {
+            &prefix[..]
+        };
+        let len = u32::try_from(tag.len() + payload.len())?;
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(tag);
+        crc.update(payload);
+        file.write_u32_le(len).await?;
+        file.write_u32_le(crc.finalize()).await?;
+        if !tag.is_empty() {
+            file.write_all(tag).await?;
+        }
+        file.write_all(payload).await?;
+        let size = 8 + u64::from(len);
         if buffer.capacity() > REUSE_LIMIT {
             *buffer = Vec::new();
             *compressed = Vec::new();
@@ -766,6 +827,7 @@ async fn write_footer(
     level: u8,
     row_bytes: u64,
     key_count: u64,
+    compression: crate::Compression,
 ) -> anyhow::Result<u64> {
     let mut padding = [0; 57];
     padding[..4].copy_from_slice(b"BLM1");
@@ -776,7 +838,11 @@ async fn write_footer(
     padding[21..25].copy_from_slice(b"KEY1");
     padding[25..33].copy_from_slice(&key_count.to_le_bytes());
     let footer = Footer {
-        version: 2,
+        version: if compression == crate::Compression::Zstd {
+            2
+        } else {
+            3
+        },
         num_partitions: num_partitions as u16,
         partition_pos_offset: offset,
         _padding: padding,
@@ -907,22 +973,24 @@ impl DiskTable {
         crate::metrics::record(|m| m.reads += 1);
         let frame = Frame::new(self, group);
         let count = group.num_entries as usize;
-        if crate::IoBackend::current() == crate::IoBackend::Inline {
-            return frame.read(|bytes| decode(bytes, count, capacity, select));
+        if frame.mapped.is_some() || crate::IoBackend::current() == crate::IoBackend::Inline {
+            return frame.read(|bytes| frame.decode(bytes, count, capacity, select));
         }
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         if frame.size != 0 && crate::IoBackend::current() == crate::IoBackend::IoUring {
             let bytes = frame.ring().await?;
-            return decode(&bytes, count, capacity, select);
+            return frame.decode(&bytes, count, capacity, select);
         }
         tokio::task::spawn_blocking(move || {
-            frame.read(|bytes| decode(bytes, count, capacity, select))
+            frame.read(|bytes| frame.decode(bytes, count, capacity, select))
         })
         .await?
     }
 }
 
 struct Frame {
+    mapped: Option<Bytes>,
+    mixed: bool,
     file: Arc<std::fs::File>,
     offset: u64,
     size: usize,
@@ -934,6 +1002,8 @@ impl Frame {
         let [a, b, c] = group.frame_bytes;
         Self {
             file: table.data_file.clone(),
+            mapped: table.mapped.clone(),
+            mixed: table.mixed,
             offset: group.l2_offset.into(),
             size: u32::from_le_bytes([a, b, c, 0]) as usize,
             data_len: table.data_len,
@@ -950,13 +1020,28 @@ impl Frame {
         let size = if size == 0 {
             // Rare oversized frames cannot fit the inline length.
             let mut header = [0; 4];
-            read_at(file, &mut header, offset)?;
+            if let Some(map) = &self.mapped {
+                header.copy_from_slice(
+                    map.get(offset as usize..)
+                        .and_then(|s| s.get(..4))
+                        .context("short frame header")?,
+                );
+            } else {
+                read_at(file, &mut header, offset)?;
+            }
             let len = u32::from_le_bytes(header) as u64 + 8;
             ensure!(offset + len <= data_len, "invalid group length");
             usize::try_from(len)?
         } else {
             size
         };
+        if let Some(map) = &self.mapped {
+            let bytes = map
+                .get(offset as usize..)
+                .and_then(|s| s.get(..size))
+                .context("short mapped frame")?;
+            return decode_frame(bytes);
+        }
         FRAME.with(|cell| {
             let mut frame = cell.borrow_mut();
             if size > REUSE_LIMIT {
@@ -982,7 +1067,7 @@ thread_local! {
     static OUTPUT: std::cell::RefCell<Vec<u8>>=const {std::cell::RefCell::new(Vec::new())};
 }
 
-fn unpack(frame: &[u8], buffer: &mut Vec<u8>) -> anyhow::Result<()> {
+fn payload(frame: &[u8]) -> anyhow::Result<&[u8]> {
     let (header, compressed) = frame.split_at_checked(8).context("short group")?;
     ensure!(
         u32::from_le_bytes(header[..4].try_into()?) as usize == compressed.len(),
@@ -992,6 +1077,10 @@ fn unpack(frame: &[u8], buffer: &mut Vec<u8>) -> anyhow::Result<()> {
         crc32fast::hash(compressed).to_le_bytes() == header[4..],
         "group checksum mismatch"
     );
+    Ok(compressed)
+}
+
+fn unpack(compressed: &[u8], buffer: &mut Vec<u8>) -> anyhow::Result<()> {
     buffer.clear();
     match zstd::zstd_safe::get_frame_content_size(compressed) {
         Ok(Some(n)) if n <= REUSE_LIMIT as u64 => {
@@ -1006,34 +1095,63 @@ fn unpack(frame: &[u8], buffer: &mut Vec<u8>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn decode<T>(
-    frame: &[u8],
-    count: usize,
-    capacity: usize,
-    select: impl Fn(&[u8], u64) -> Option<T>,
-) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
-    OUTPUT.with(|cell| {
-        let mut buffer = cell.borrow_mut();
-        unpack(frame, &mut buffer)?;
-        if capacity != 0 && buffer.len() <= capacity.min(u32::MAX as usize) {
-            // Transfer the allocation to Bytes. Shrink the backing allocation
-            // to the charged payload length before retaining it.
-            let data = Bytes::from(std::mem::take(&mut *buffer).into_boxed_slice());
-            let mut starts = [0; 28];
-            let rows = parse_rows(&data, Some(&data), Some(&mut starts), count, select)?;
-            Ok((rows, Some(Block { data, starts })))
-        } else {
-            let rows = parse_rows(&buffer, None, None, count, select);
-            if buffer.capacity() > REUSE_LIMIT {
-                *buffer = Vec::new();
+impl Frame {
+    fn decode<T>(
+        &self,
+        frame: &[u8],
+        count: usize,
+        capacity: usize,
+        select: impl Fn(&[u8], u64) -> Option<T>,
+    ) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
+        let data = payload(frame)?;
+        let compressed = if self.mixed {
+            match data.split_first() {
+                Some((&RAW, bytes)) => {
+                    if let Some(map) = &self.mapped {
+                        // Share the underlying run, even if decoded caching is off.
+                        return Ok((parse_rows(bytes, Some(map), None, count, select)?, None));
+                    }
+                    if capacity != 0 && bytes.len() <= capacity {
+                        let data = Bytes::copy_from_slice(bytes);
+                        let mut starts = [0; 28];
+                        let rows =
+                            parse_rows(&data, Some(&data), Some(&mut starts), count, select)?;
+                        return Ok((rows, Some(Block { data, starts })));
+                    }
+                    return Ok((parse_rows(bytes, None, None, count, select)?, None));
+                }
+                Some((&ZSTD, bytes)) => bytes,
+                _ => anyhow::bail!("unsupported block codec"),
             }
-            Ok((rows?, None))
-        }
-    })
+        } else {
+            data
+        };
+        OUTPUT.with(|cell| {
+            let mut buffer = cell.borrow_mut();
+            unpack(compressed, &mut buffer)?;
+            if capacity != 0 && buffer.len() <= capacity.min(u32::MAX as usize) {
+                // Transfer the allocation to Bytes. Shrink the backing allocation
+                // to the charged payload length before retaining it.
+                let data = Bytes::from(std::mem::take(&mut *buffer).into_boxed_slice());
+                let mut starts = [0; 28];
+                let rows = parse_rows(&data, Some(&data), Some(&mut starts), count, select)?;
+                Ok((rows, Some(Block { data, starts })))
+            } else if self.mapped.is_some() {
+                // Return slices of the decoder output without a second value copy.
+                let data = Bytes::from(std::mem::take(&mut *buffer));
+                Ok((parse_rows(&data, Some(&data), None, count, select)?, None))
+            } else {
+                let rows = parse_rows(&buffer, None, None, count, select);
+                if buffer.capacity() > REUSE_LIMIT {
+                    *buffer = Vec::new();
+                }
+                Ok((rows?, None))
+            }
+        })
+    }
 }
 
-// Validate every row. Cached results share the block, while a small
-// uncached lookup never pins an unrelated group after returning.
+// Validate every row before exposing any selected slices.
 fn parse_rows<T>(
     mut data: &[u8],
     backing: Option<&Bytes>,
@@ -1444,6 +1562,7 @@ mod tests {
             id,
             dir.path().to_owned(),
             crate::IndexResidency::Full,
+            false,
             false,
         )
         .await
@@ -3144,10 +3263,10 @@ mod frame_tests {
                 let mut frame = (encoded.len() as u32).to_le_bytes().to_vec();
                 frame.extend_from_slice(&crc32fast::hash(&encoded).to_le_bytes());
                 frame.extend_from_slice(&encoded);
-                super::unpack(&frame, &mut scratch).unwrap();
+                super::unpack(super::payload(&frame).unwrap(), &mut scratch).unwrap();
                 assert_eq!(scratch, raw);
                 frame[4] ^= 1;
-                assert!(super::unpack(&frame, &mut scratch).is_err());
+                assert!(super::payload(&frame).is_err());
             }
         }
     }

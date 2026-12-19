@@ -106,6 +106,18 @@ pub struct ShardedDB {
 }
 
 impl ShardedDB {
+    /// Map immutable run data for direct reads. A page fault can block the
+    /// calling thread. Returned slices can retain entire retired files.
+    ///
+    /// # Safety
+    /// No other code or process may modify or truncate a published data file
+    /// while it can be mapped, including after close until all reads finish
+    /// and every returned slice is dropped. Removing a file by unlink is safe.
+    pub async unsafe fn open_mmap(mut options: ShardOptions) -> Result<Self> {
+        options.db.mmap = true;
+        Self::open(options).await
+    }
+
     pub async fn open(options: ShardOptions) -> Result<Self> {
         DB::validate(&options.db)?;
         ensure!((1..=65536).contains(&options.shards), "invalid shard count");

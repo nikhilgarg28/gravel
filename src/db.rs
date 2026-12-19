@@ -113,6 +113,18 @@ impl DB {
         Ok(DirectoryLock(lock))
     }
 
+    /// Map immutable run data for direct reads. A page fault can block the
+    /// calling thread. Returned slices can retain entire retired files.
+    ///
+    /// # Safety
+    /// No other code or process may modify or truncate a published data file
+    /// while it can be mapped, including after close until all reads finish
+    /// and every returned slice is dropped. Removing a file by unlink is safe.
+    pub async unsafe fn open_mmap(mut options: DBOptions) -> Result<Self> {
+        options.mmap = true;
+        Self::open(options).await
+    }
+
     /// Open a new or existing database. Partition count is fixed at creation.
     pub async fn open(options: DBOptions) -> Result<Self> {
         Self::validate(&options)?;

@@ -24,8 +24,7 @@ fn point<const DISK_FIRST: bool, const FILTER: bool>(
         if FILTER {
             view.memory(k, h, 0)
         } else {
-            let p = utils::partition_from_hash(h, view.active.num_partitions);
-            view.active.inner().get(&(p, h, k.clone(), 0)).cloned()
+            view.active.unfiltered(k, h, 0)
         }
     };
     if !DISK_FIRST && let Some(v) = memory() {
@@ -77,7 +76,7 @@ async fn read_order() -> Result<()> {
     assert_eq!(db.run_stats().await.len(), 8);
     assert!(db.0.view.read().await.sealed.is_empty());
     println!("operation,order,trial,queries,elapsed_ns");
-    let mut paths = ["btree", "filtered", "disk_first"];
+    let mut paths = ["unfiltered", "filtered", "disk_first"];
     for trial in 0..=if quick { 1 } else { 15 } {
         for op in ["hit", "recent", "miss"] {
             let pts: Vec<_> = (0..queries)
@@ -93,7 +92,7 @@ async fn read_order() -> Result<()> {
             for path in paths {
                 let t = Instant::now();
                 let out = match path {
-                    "btree" => pts
+                    "unfiltered" => pts
                         .iter()
                         .map(|k| point::<false, false>(&db, k))
                         .collect::<GravelResult<Vec<_>>>()?,

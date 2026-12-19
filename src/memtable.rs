@@ -5,6 +5,7 @@ use crate::utils;
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use crc32fast::Hasher;
+use hashbrown::{HashTable, hash_table::Entry as Slot};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,12 +14,107 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 type Entry = (Bytes, u64, Value);
-type Rows = BTreeMap<(u64, u64, Bytes, u64), Value>;
 
+const USE_FILTER: bool = true;
+const MAX_SHIFT: usize = 128;
+type Row = (u64, Value);
+
+// A plain put needs no per-key allocation beyond the key and value bytes.
+// Keep short lists and append-only ordinal sequences contiguous. Bound
+// shifting for random insertion into a long list with a tree for that key.
+enum Values {
+    One(Row),
+    List(Vec<Row>),
+    Tree(BTreeMap<u64, Value>),
+}
+impl Values {
+    fn put(&mut self, ordinal: u64, value: Value) {
+        match self {
+            Self::One((o, v)) if *o == ordinal => *v = value,
+            Self::One(row) => {
+                let first = std::mem::replace(row, (0, Value::Tombstone));
+                let other = (ordinal, value);
+                *self = Self::List(if first.0 < ordinal {
+                    vec![first, other]
+                } else {
+                    vec![other, first]
+                });
+            }
+            Self::List(rows) => {
+                if ordinal > rows.last().unwrap().0 {
+                    rows.push((ordinal, value));
+                    return;
+                }
+                match rows.binary_search_by_key(&ordinal, |r| r.0) {
+                    Ok(i) => rows[i].1 = value,
+                    Err(i) if rows.len() - i <= MAX_SHIFT => rows.insert(i, (ordinal, value)),
+                    Err(_) => {
+                        let mut tree: BTreeMap<_, _> = std::mem::take(rows).into_iter().collect();
+                        tree.insert(ordinal, value);
+                        *self = Self::Tree(tree);
+                    }
+                }
+            }
+            Self::Tree(tree) => {
+                tree.insert(ordinal, value);
+            }
+        }
+    }
+
+    fn get(&self, ordinal: u64) -> Option<&Value> {
+        match self {
+            Self::One((o, v)) => (*o == ordinal).then_some(v),
+            Self::List(rows) => rows
+                .binary_search_by_key(&ordinal, |r| r.0)
+                .ok()
+                .map(|i| &rows[i].1),
+            Self::Tree(tree) => tree.get(&ordinal),
+        }
+    }
+    fn range(&self, min: u64, max: u64) -> RowIter<'_> {
+        let rows = match self {
+            Self::One(row) => std::slice::from_ref(row),
+            Self::List(rows) => rows.as_slice(),
+            Self::Tree(tree) => return RowIter::Tree(tree.range(min..=max)),
+        };
+        let a = if min == 0 {
+            0
+        } else {
+            rows.partition_point(|r| r.0 < min)
+        };
+        let b = if max == u64::MAX {
+            rows.len()
+        } else {
+            rows.partition_point(|r| r.0 <= max)
+        };
+        RowIter::Slice(rows[a..b].iter())
+    }
+}
+
+enum RowIter<'a> {
+    Slice(std::slice::Iter<'a, Row>),
+    Tree(std::collections::btree_map::Range<'a, u64, Value>),
+}
+impl<'a> Iterator for RowIter<'a> {
+    type Item = (u64, &'a Value);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Slice(rows) => rows.next().map(|(o, v)| (*o, v)),
+            Self::Tree(rows) => rows.next().map(|(o, v)| (*o, v)),
+        }
+    }
+}
+
+struct Record {
+    hash: u64,
+    key: Bytes,
+    values: Values,
+}
 pub struct Memtable {
     pub id: TableId,
     pub num_partitions: u64,
-    data: Rows,
+    parts: Vec<HashTable<Record>>,
+    keys: usize,
     filter: Vec<u64>,
 }
 
@@ -27,61 +123,71 @@ impl Memtable {
         Self {
             id,
             num_partitions,
-            data: BTreeMap::new(),
+            parts: Vec::new(),
+            keys: 0,
             filter: Vec::new(),
         }
     }
-
     pub fn apply(&mut self, entries: &[Entry]) {
-        for (key, ordinal, value) in entries {
-            let hash = utils::hash(key);
-            let partition = utils::partition_from_hash(hash, self.num_partitions);
-            if !self.filter.is_empty() {
-                let i = bucket(hash, self.filter.len());
-                self.filter[i] |= bits(hash);
-            }
-            self.data
-                .insert((partition, hash, key.clone(), *ordinal), value.clone());
+        if self.parts.is_empty() && !entries.is_empty() {
+            self.parts
+                .resize_with(self.num_partitions as usize, HashTable::new);
         }
-        // Most lookups in an append-heavy cache target older immutable
-        // runs. Rule out the entire memtable with one word before walking
-        // the B-tree. Include deletes and expired entries: they shadow data.
-        // Size by actual rows after the batch, never by the configured cap.
-        let n = self.data.len();
-        if n >= 256 && n > self.filter.len() * 6 {
-            let words = n.div_ceil(6).next_power_of_two();
+        for (key, o, value) in entries {
+            self.insert(key, utils::hash(key), *o, value);
+        }
+        // Size by distinct keys. A replacement or another ordinal cannot
+        // change filter membership. Include tombstones and expired values.
+        if USE_FILTER && self.keys >= 256 && self.keys > self.filter.len() * 6 {
+            let words = self.keys.div_ceil(6).next_power_of_two();
             self.filter = vec![0; words];
-            for &(_, h, _, _) in self.data.keys() {
-                self.filter[bucket(h, words)] |= bits(h);
+            for rec in self.parts.iter().flatten() {
+                self.filter[bucket(rec.hash, words)] |= bits(rec.hash);
             }
         }
     }
-
-    #[inline]
-    fn may_contain(&self, hash: u64) -> bool {
-        if self.filter.is_empty() {
-            return !self.data.is_empty();
+    fn insert(&mut self, key: &Bytes, hash: u64, o: u64, value: &Value) {
+        let part = utils::partition_from_hash(hash, self.num_partitions) as usize;
+        match self.parts[part].entry(hash, |r| r.key == *key, |r| r.hash) {
+            Slot::Occupied(mut entry) => entry.get_mut().values.put(o, value.clone()),
+            Slot::Vacant(entry) => {
+                entry.insert(Record {
+                    hash,
+                    key: key.clone(),
+                    values: Values::One((o, value.clone())),
+                });
+                self.keys += 1;
+                if USE_FILTER && !self.filter.is_empty() {
+                    let i = bucket(hash, self.filter.len());
+                    self.filter[i] |= bits(hash);
+                }
+            }
         }
-        let mask = bits(hash);
-        self.filter[bucket(hash, self.filter.len())] & mask == mask
     }
-
-    pub fn inner(&self) -> &Rows {
-        &self.data
-    }
-}
-impl Memtable {
     #[inline]
-    pub(crate) fn lookup(&self, key: &Bytes, hash: u64, ordinal: u64) -> Option<Value> {
-        if !self.may_contain(hash) {
+    fn find(&self, key: &Bytes, hash: u64, filter: bool) -> Option<&Values> {
+        if self.keys == 0 {
             return None;
         }
-        let partition = utils::partition_from_hash(hash, self.num_partitions);
-        self.data
-            .get(&(partition, hash, key.clone(), ordinal))
-            .cloned()
+        if USE_FILTER && filter && !self.filter.is_empty() {
+            let mask = bits(hash);
+            if self.filter[bucket(hash, self.filter.len())] & mask != mask {
+                return None;
+            }
+        }
+        let part = utils::partition_from_hash(hash, self.num_partitions) as usize;
+        self.parts[part]
+            .find(hash, |r| r.key == *key)
+            .map(|r| &r.values)
     }
-
+    #[inline]
+    pub(crate) fn lookup(&self, key: &Bytes, hash: u64, ordinal: u64) -> Option<Value> {
+        self.find(key, hash, true)?.get(ordinal).cloned()
+    }
+    #[cfg(test)]
+    pub(crate) fn unfiltered(&self, key: &Bytes, hash: u64, ordinal: u64) -> Option<Value> {
+        self.find(key, hash, false)?.get(ordinal).cloned()
+    }
     pub(crate) fn range(
         &self,
         key: &Bytes,
@@ -89,18 +195,55 @@ impl Memtable {
         min: u64,
         max: u64,
         limit: Option<usize>,
-    ) -> Vec<(u64, Value)> {
-        if !self.may_contain(hash) || min > max || limit == Some(0) {
+    ) -> Vec<Row> {
+        if min > max || limit == Some(0) {
             return Vec::new();
         }
-        let partition = utils::partition_from_hash(hash, self.num_partitions);
-        let start = (partition, hash, key.clone(), min);
-        let end = (partition, hash, key.clone(), max);
-        self.data
-            .range(start..=end)
+        let Some(values) = self.find(key, hash, true) else {
+            return Vec::new();
+        };
+        values
+            .range(min, max)
             .take(limit.unwrap_or(usize::MAX))
-            .map(|((_, _, _, ordinal), v)| (*ordinal, v.clone()))
+            .map(|(o, v)| (o, v.clone()))
             .collect()
+    }
+    pub(crate) fn key_count(&self) -> u64 {
+        self.keys as u64
+    }
+
+    // Sort a sealed partition's key references once, never its payloads.
+    // Hash collisions are ordered by the full key before ordinal.
+    pub(crate) fn sorted(&self, part: u64) -> Partition<'_> {
+        let mut keys = Vec::new();
+        if let Some(table) = self.parts.get(part as usize) {
+            keys.reserve_exact(table.len());
+            keys.extend(table.iter().map(|r| (r.hash, r)));
+            keys.sort_unstable_by(|(h, a), (g, b)| h.cmp(g).then_with(|| a.key.cmp(&b.key)));
+        }
+        Partition {
+            keys: keys.into_iter(),
+            current: None,
+        }
+    }
+}
+
+pub(crate) struct Partition<'a> {
+    keys: std::vec::IntoIter<(u64, &'a Record)>,
+    current: Option<(u64, &'a Bytes, RowIter<'a>)>,
+}
+impl<'a> Iterator for Partition<'a> {
+    type Item = (u64, &'a Bytes, u64, &'a Value);
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((h, k, rows)) = &mut self.current
+                && let Some((o, v)) = rows.next()
+            {
+                return Some((*h, *k, o, v));
+            }
+            let (h, r) = self.keys.next()?;
+            self.current = Some((h, &r.key, r.values.range(0, u64::MAX)));
+        }
     }
 }
 

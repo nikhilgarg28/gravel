@@ -630,3 +630,52 @@ async fn large_memtable_shadows_disk_before_and_after_wal_replay() -> anyhow::Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn ordinal_history_survives_wal_flush_and_merge() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let opts = options(&dir);
+    let key = Bytes::from("list");
+    let mut db = DB::open(opts.clone()).await?;
+    let mut b = WriteBatch::new();
+    for o in 0..600 {
+        b.set(key.clone(), o, "base".into(), None);
+    }
+    db.update(b).await?;
+    db.flush().await?;
+    let mut changes = WriteBatch::new();
+    for o in (0..600).rev() {
+        match o % 4 {
+            0 => changes.delete(key.clone(), o),
+            1 => changes.set(key.clone(), o, "gone".into(), Some(0)),
+            2 => changes.set(key.clone(), o, "new".into(), None),
+            _ => {}
+        }
+    }
+    changes.set(key.clone(), u64::MAX, "last".into(), None);
+    changes.set(key.clone(), 0, "restored".into(), None);
+    db.update(changes).await?;
+    let mut expected = vec![(0, Bytes::from("restored"))];
+    for o in 1..600 {
+        if o % 4 >= 2 {
+            expected.push((o, Bytes::from(if o % 4 == 2 { "new" } else { "base" })));
+        }
+    }
+    expected.push((u64::MAX, Bytes::from("last")));
+    for stage in 0..5 {
+        match stage {
+            1 | 4 => {
+                drop(db);
+                db = DB::open(opts.clone()).await?;
+            }
+            2 => db.flush().await?,
+            3 => db.compact().await?,
+            _ => {}
+        }
+        assert_eq!(db.scan(&key, 0, u64::MAX, None).await?, expected);
+        assert_eq!(db.scan(&key, 2, 100, Some(11)).await?, expected[1..12]);
+        assert_eq!(db.get(&key, 4).await?, None);
+        assert_eq!(db.get(&key, u64::MAX).await?, Some("last".into()));
+    }
+    Ok(())
+}

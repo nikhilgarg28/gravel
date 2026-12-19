@@ -122,8 +122,7 @@ impl<'a> Merge<'a> {
 // Resolve a sealed memtable over a sorted run merge, including tombstone
 // retention at non-bottom tiers. Both immutable layouts consume this stream.
 pub(super) struct Rows<'a> {
-    current:
-        std::iter::Peekable<std::collections::btree_map::Range<'a, (u64, u64, Bytes, u64), Value>>,
+    current: std::iter::Peekable<crate::memtable::Partition<'a>>,
     merge: Merge<'a>,
     next: Option<(Key, Value)>,
     bottom: bool,
@@ -135,9 +134,7 @@ impl<'a> Rows<'a> {
         inputs: &'a [Source],
         bottom: bool,
     ) -> anyhow::Result<Self> {
-        let start = (partition, 0, Bytes::new(), 0);
-        let end = (partition + 1, 0, Bytes::new(), 0);
-        let current = memtable.inner().range(start..end).peekable();
+        let current = memtable.sorted(partition).peekable();
         let mut merge = Merge::start(inputs, partition as usize).await?;
         let next = merge.next().await?;
 
@@ -159,8 +156,8 @@ impl<'a> Rows<'a> {
         loop {
             // The sealed memtable is always newer than every run.
             let ordering = match (current.peek(), &*next) {
-                (Some(((.., h, k, o), _)), Some(((hash, key, ordinal), _))) => {
-                    (h, k, o).cmp(&(hash, key, ordinal))
+                (Some((h, k, o, _)), Some(((hash, key, ordinal), _))) => {
+                    (h, *k, o).cmp(&(hash, key, ordinal))
                 }
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -172,8 +169,8 @@ impl<'a> Rows<'a> {
                 if ordering.is_eq() {
                     *next = merge.next().await?;
                 }
-                let ((_, h, k, o), v) = current.next().unwrap();
-                ((*h, k.clone(), *o), v.clone())
+                let (h, k, o, v) = current.next().unwrap();
+                ((h, k.clone(), o), v.clone())
             };
             if !merge.inputs.is_empty() || *bottom {
                 if v.is_expired() {

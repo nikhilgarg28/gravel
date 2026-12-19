@@ -634,12 +634,7 @@ async fn write_groups(
     let num_partitions = memtable.num_partitions;
     let mut data_offset = 0u32;
     let mut index_offset = 0u32;
-    let mut previous = None;
-    let active_keys = memtable
-        .inner()
-        .keys()
-        .filter(|k| previous.replace(k.1) != Some(k.1))
-        .count() as u64;
+    let active_keys = memtable.key_count();
     let bound = inputs.iter().map(|t| t.table.key_count).sum::<u64>() + active_keys;
     let mut filter = crate::links::FilterBuilder::new(bound)?;
     let mut sigs = Vec::new();

@@ -29,6 +29,7 @@ tempfile = "3.10"
 [features]
 bench-metrics = []
 bench-lmdb = []
+phase-profile = []
 io-uring = ["dep:tokio-uring"]
 
 [[bench]]

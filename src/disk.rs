@@ -1103,13 +1103,20 @@ impl Frame {
         capacity: usize,
         select: impl Fn(&[u8], u64) -> Option<T>,
     ) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
+        #[cfg(feature = "phase-profile")]
+        crate::phases::mark(6);
         let data = payload(frame)?;
+        #[cfg(feature = "phase-profile")]
+        crate::phases::mark(7);
         let compressed = if self.mixed {
             match data.split_first() {
                 Some((&RAW, bytes)) => {
                     if let Some(map) = &self.mapped {
                         // Share the underlying run, even if decoded caching is off.
-                        return Ok((parse_rows(bytes, Some(map), None, count, select)?, None));
+                        let rows = parse_rows(bytes, Some(map), None, count, select)?;
+                        #[cfg(feature = "phase-profile")]
+                        crate::phases::mark(8);
+                        return Ok((rows, None));
                     }
                     if capacity != 0 && bytes.len() <= capacity {
                         let data = Bytes::copy_from_slice(bytes);
@@ -1267,6 +1274,8 @@ impl DiskTable {
         key_hash: u64,
         ordinal: u64,
     ) -> GravelResult<Option<Value>> {
+        #[cfg(feature = "phase-profile")]
+        crate::phases::mark(3);
         // Compute partition and hash
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.runs += 1);
@@ -1294,6 +1303,8 @@ impl DiskTable {
             0
         };
         let (start, end) = ef.upper_bound_approx_range(signature, width);
+        #[cfg(feature = "phase-profile")]
+        crate::phases::mark(4);
         for i in start.saturating_sub(1)..end {
             let group = self
                 .l1_groups
@@ -1309,6 +1320,8 @@ impl DiskTable {
             if lanes == 0 {
                 continue;
             }
+            #[cfg(feature = "phase-profile")]
+            crate::phases::mark(5);
             let (capacity, hit) =
                 crate::block_cache::lookup((self.incarnation, group.l2_offset), |block| {
                     block.point(lanes, key, ordinal)

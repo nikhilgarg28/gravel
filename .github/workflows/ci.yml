@@ -50,6 +50,8 @@ jobs:
           cargo bench --locked --features bench-lmdb --bench small -- --quick --writes
           cargo bench --locked --features bench-lmdb --bench small -- --quick --fingerprints
           cargo bench --locked --features bench-lmdb --bench small -- --quick --immutable
+          cargo bench --locked --bench memtables -- --quick
+          cargo bench --locked --bench memtables -- --quick --memory
           cargo bench --locked --features bench-lmdb --bench small -- --quick --buckets --mixed
           cargo bench --locked --features bench-lmdb --bench small -- --quick --buckets --filters
           cargo bench --locked --features bench-lmdb --bench small -- --quick --rows --four --local

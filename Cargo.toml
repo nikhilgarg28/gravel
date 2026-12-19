@@ -8,6 +8,7 @@ description = "A hash-based LSM key-value store with ordered scans within a key"
 repository = "https://github.com/nikhilgarg28/gravel"
 
 [dependencies]
+hashbrown = { version = "0.16", default-features = false }
 memmap2 = "0.9"
 futures = "0.3"
 clockworker = { git = "https://github.com/nikhilgarg28/clockworker", rev = "68ce1b45a4fffb7a98598d595ed931f6e4397cbb" }
@@ -80,4 +81,8 @@ harness = false
 
 [[bench]]
 name = "linked"
+harness = false
+
+[[bench]]
+name = "memtables"
 harness = false

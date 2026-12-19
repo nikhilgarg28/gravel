@@ -27,6 +27,8 @@ impl Drop for DirectoryLock {
     }
 }
 
+#[cfg(test)]
+mod immutable;
 mod trim;
 
 struct Inner {

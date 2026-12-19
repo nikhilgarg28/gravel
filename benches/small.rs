@@ -2,6 +2,8 @@
 #[cfg(target_os = "linux")]
 #[path = "small/fingerprints.rs"]
 mod fingerprints;
+#[path = "small/immutable.rs"]
+mod immutable;
 use anyhow::Result;
 use bytes::Bytes;
 use gravel::{Compression, DBOptions, IoBackend, ShardOptions, ShardedDB, Table, WriteBatch};
@@ -168,6 +170,9 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let quick = flag("--quick") || flag("--test");
+    if flag("--immutable") {
+        return immutable::compare(quick).await;
+    }
     #[cfg(target_os = "linux")]
     if flag("--fingerprints") {
         return fingerprints::compare(quick, flag("--mixed"), flag("--cold")).await;

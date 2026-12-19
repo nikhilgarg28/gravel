@@ -76,3 +76,7 @@ required-features = ["bench-lmdb"]
 [[bench]]
 name = "ordered"
 harness = false
+
+[[bench]]
+name = "linked"
+harness = false

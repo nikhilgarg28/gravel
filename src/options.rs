@@ -102,6 +102,7 @@ pub struct DBOptions {
     pub cache_limits: Option<CacheLimits>,
     pub compaction: Compaction,
     pub blocks: BlockOptions,
+    pub(crate) point_only: bool,
     pub(crate) mmap: bool,
     pub index_residency: IndexResidency,
     pub data_dir: PathBuf,
@@ -116,6 +117,18 @@ pub struct DBOptions {
 }
 
 impl DBOptions {
+    /// Create or reopen a key-only database. Requires open_mmap and a
+    /// dedicated directory. No ordinal index, Bloom filters or compression.
+    pub fn point_only(mut self) -> Self {
+        self.point_only = true;
+        self.link_runs = false;
+        self.blocks = BlockOptions {
+            compression: Compression::Raw,
+            ..Default::default()
+        };
+        self
+    }
+
     pub fn new(
         data_dir: PathBuf,
         max_memtables: usize,
@@ -127,6 +140,7 @@ impl DBOptions {
             cache_limits: None,
             compaction: Compaction::default(),
             blocks: Default::default(),
+            point_only: false,
             mmap: false,
             index_residency: IndexResidency::default(),
             data_dir,

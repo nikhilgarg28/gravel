@@ -38,8 +38,12 @@ impl ManifestData {
         );
         let mut data = Self::try_from(Bytes::copy_from_slice(payload))?;
         ensure!(
-            matches!(data.version, 2 | 3),
+            matches!(data.version, 2..=4),
             "unsupported manifest version"
+        );
+        ensure!(
+            (data.version == 4) == options.point_only,
+            "point-only layout mismatch"
         );
         ensure!(
             data.options.num_partitions == options.num_partitions,
@@ -256,6 +260,7 @@ pub mod fbs {
                 cache_limits: None,
                 compaction: Default::default(),
                 blocks: Default::default(),
+                point_only: false,
                 mmap: false,
                 index_residency: Default::default(),
                 data_dir,

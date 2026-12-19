@@ -125,6 +125,21 @@ impl Band {
 pub(crate) struct Runs(Vec<Arc<Band>>);
 
 impl Runs {
+    pub(crate) fn stats(&self) -> Vec<crate::RunStats> {
+        self.0
+            .iter()
+            .flat_map(|band| {
+                let bytes = band.lines.capacity() * size_of::<Line>();
+                let n = band.tables.len();
+                band.tables.iter().enumerate().map(move |(i, t)| {
+                    let mut s = t.stats();
+                    s.index_bytes += bytes / n + usize::from(i < bytes % n);
+                    s
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn single(&self) -> Option<&DiskTable> {
         let [band] = self.0.as_slice() else {
             return None;

@@ -13,7 +13,7 @@ struct Input<'a> {
     rows: VecDeque<(Key, Value)>,
 }
 
-pub(super) struct Merge<'a> {
+struct Merge<'a> {
     partition: usize,
     inputs: Vec<Input<'a>>,
     heads: BinaryHeap<Reverse<(Key, usize)>>,
@@ -40,7 +40,20 @@ impl<'a> Merge<'a> {
 
     async fn advance(&mut self, i: usize) -> anyhow::Result<()> {
         let src = &mut self.inputs[i];
-        if src.rows.is_empty() {
+        if let Some(buckets) = &src.table.buckets {
+            while src.rows.is_empty() {
+                let Some(group) = buckets.group(self.partition, src.group) else {
+                    return Ok(());
+                };
+                for lane in 0..group.num_entries as usize {
+                    let map = src.table.mapped.as_ref().context("missing bucket data")?;
+                    let (key, value) = buckets::row(map, group, lane)?;
+                    src.rows
+                        .push_back(((utils::hash(key), map.slice_ref(key), 0), value));
+                }
+                src.group += 1;
+            }
+        } else if src.rows.is_empty() {
             let count = src.table.l0_efs[self.partition].len();
             if src.group == count {
                 return Ok(());
@@ -75,6 +88,76 @@ impl<'a> Merge<'a> {
                 return Ok(Some((key, value)));
             }
             source = self.heads.pop().unwrap().0.1;
+        }
+    }
+}
+
+// Resolve a sealed memtable over a sorted run merge, including tombstone
+// retention at non-bottom tiers. Both immutable layouts consume this stream.
+pub(super) struct Rows<'a> {
+    current:
+        std::iter::Peekable<std::collections::btree_map::Range<'a, (u64, u64, Bytes, u64), Value>>,
+    merge: Merge<'a>,
+    next: Option<(Key, Value)>,
+    bottom: bool,
+}
+impl<'a> Rows<'a> {
+    pub async fn start(
+        partition: u64,
+        memtable: &'a Memtable,
+        inputs: &'a [Arc<DiskTable>],
+        bottom: bool,
+    ) -> anyhow::Result<Self> {
+        let start = (partition, 0, Bytes::new(), 0);
+        let end = (partition + 1, 0, Bytes::new(), 0);
+        let current = memtable.inner().range(start..end).peekable();
+        let mut merge = Merge::start(inputs, partition as usize).await?;
+        let next = merge.next().await?;
+
+        Ok(Self {
+            current,
+            merge,
+            next,
+            bottom,
+        })
+    }
+
+    pub async fn next(&mut self) -> anyhow::Result<Option<(Key, Value)>> {
+        let Self {
+            current,
+            merge,
+            next,
+            bottom,
+        } = self;
+        loop {
+            // The sealed memtable is always newer than every run.
+            let ordering = match (current.peek(), &*next) {
+                (Some(((.., h, k, o), _)), Some(((hash, key, ordinal), _))) => {
+                    (h, k, o).cmp(&(hash, key, ordinal))
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => return Ok(None),
+            };
+            let ((h, k, o), mut v) = if ordering.is_gt() {
+                std::mem::replace(next, merge.next().await?).unwrap()
+            } else {
+                if ordering.is_eq() {
+                    *next = merge.next().await?;
+                }
+                let ((_, h, k, o), v) = current.next().unwrap();
+                ((*h, k.clone(), *o), v.clone())
+            };
+            if !merge.inputs.is_empty() || *bottom {
+                if v.is_expired() {
+                    v = Value::Tombstone;
+                }
+                if *bottom && matches!(v, Value::Tombstone) {
+                    continue;
+                }
+            }
+
+            return Ok(Some(((h, k, o), v)));
         }
     }
 }

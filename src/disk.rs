@@ -29,6 +29,7 @@ pub struct DiskTable {
     mapped: Option<Bytes>,
     mixed: bool,
     points: Option<Arc<points::Points>>,
+    buckets: Option<buckets::Buckets>,
     data_len: u64,
 }
 
@@ -42,11 +43,11 @@ pub(crate) enum Build<'a> {
 }
 
 pub(crate) mod batch;
+mod buckets;
 mod points;
 mod residency;
 use residency::{Index, Scratch};
 mod merge;
-use merge::Merge;
 
 impl DiskTable {
     pub(crate) fn partitions(&self) -> u64 {
@@ -60,6 +61,7 @@ impl DiskTable {
             crate::IndexResidency::Offsets { min_level: 0 },
             false,
             false,
+            false,
         )
         .await
     }
@@ -70,9 +72,25 @@ impl DiskTable {
             level: self.level,
             file_bytes: self.file_bytes,
             row_bytes: (self.row_bytes != u64::MAX).then_some(self.row_bytes),
-            group_bytes: self.l1_groups.heap_bytes(),
+            group_bytes: self
+                .buckets
+                .as_ref()
+                .map_or_else(|| self.l1_groups.heap_bytes(), |b| b.bytes()),
             point_bytes: self.points.as_ref().map_or(0, |p| p.bytes()),
-            index: self.l1_groups.mode(),
+            index_bytes: self.buckets.as_ref().map_or_else(
+                || {
+                    self.l1_groups.heap_bytes()
+                        + size_of_val(&*self.l0_efs)
+                        + self.l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
+                        + self.points.as_ref().map_or(0, |p| p.heap_bytes())
+                },
+                |b| b.bytes(),
+            ),
+            index: if self.buckets.is_some() {
+                crate::ResidentIndex::Buckets
+            } else {
+                self.l1_groups.mode()
+            },
         }
     }
 
@@ -96,6 +114,7 @@ impl DiskTable {
             policy,
             options.link_runs,
             options.mmap,
+            options.point_only,
         )
         .await
     }
@@ -117,6 +136,7 @@ impl DiskTable {
             policy,
             options.link_runs,
             options.mmap,
+            options.point_only,
         )
         .await
     }
@@ -129,6 +149,9 @@ impl DiskTable {
         bottom: bool,
         options: &crate::DBOptions,
     ) -> anyhow::Result<Option<Self>> {
+        if self.buckets.is_some() {
+            return Ok(None);
+        }
         match (&self.l1_groups, bottom) {
             (Index::Full(_), true) => {
                 let Some(l1_groups) = self.l1_groups.to_offsets(self.data_len) else {
@@ -149,6 +172,7 @@ impl DiskTable {
                     mapped: self.mapped.clone(),
                     mixed: self.mixed,
                     points: self.points.clone(),
+                    buckets: None,
                     data_len: self.data_len,
                 }))
             }
@@ -161,6 +185,7 @@ impl DiskTable {
                     crate::IndexResidency::Full,
                     false,
                     options.mmap,
+                    false,
                 )
                 .await?;
                 Ok(Some(table))
@@ -175,20 +200,22 @@ impl DiskTable {
         policy: crate::IndexResidency,
         link_runs: bool,
         mmap: bool,
+        point_only: bool,
     ) -> anyhow::Result<Self> {
         let table =
             tokio::task::spawn_blocking(move || Self::read_index(id, dir, policy, link_runs, mmap))
                 .await??;
+        ensure!(
+            table.buckets.is_some() == point_only,
+            "unexpected run layout"
+        );
         #[cfg(feature = "bench-metrics")]
         {
             crate::metrics::observe(id, |m| {
                 m.groups += table.l0_efs.iter().map(EF::len).sum::<usize>();
             });
             crate::metrics::record(|m| {
-                m.index_bytes += table.l0_efs.len() * size_of::<EF>()
-                    + table.l0_efs.iter().map(EF::heap_bytes).sum::<usize>()
-                    + table.l1_groups.heap_bytes()
-                    + table.points.as_ref().map_or(0, |p| p.bytes());
+                m.index_bytes += table.stats().index_bytes;
             });
         }
         Ok(table)
@@ -234,7 +261,7 @@ impl DiskTable {
 
         // Read partition positions array
         ensure!(
-            matches!(footer.version, 2 | 3) && footer.num_partitions > 0,
+            matches!(footer.version, 2..=4) && footer.num_partitions > 0,
             "unsupported index format"
         );
         let pos_offset = footer.partition_pos_offset as usize;
@@ -296,6 +323,47 @@ impl DiskTable {
             partition_index_footers.push(footer);
         }
         let num_partitions = footer.num_partitions as u64;
+        let mapped = if mmap && data_len != 0 {
+            // SAFETY: open_mmap requires exclusive control of the files.
+            // Gravel only unlinks old runs. Bytes owns the read-only mapping.
+            Some(Bytes::from_owner(unsafe {
+                memmap2::Mmap::map(&*data_file)?
+            }))
+        } else {
+            None
+        };
+        if footer.version == 4 {
+            ensure!(
+                mmap && filter_len == 0 && &footer._padding[21..25] == b"KEY1",
+                "expected mmap key-only run"
+            );
+            let key_count = u64::from_le_bytes(footer._padding[25..33].try_into()?);
+            let buckets = buckets::Buckets::read(
+                &index_file,
+                &partition_index_footers,
+                pos_offset,
+                data_len,
+                key_count,
+            )?;
+            return Ok(Self {
+                incarnation: crate::block_cache::incarnation(),
+                level,
+                row_bytes,
+                file_bytes: data_len + index_len,
+                filter,
+                key_count,
+                id,
+                num_partitions,
+                l0_efs: Arc::default(),
+                l1_groups: Index::Full(Vec::new()),
+                mapped,
+                mixed: false,
+                points: None,
+                buckets: Some(buckets),
+                data_file,
+                data_len,
+            });
+        }
         let mut l0_efs = Vec::with_capacity(num_partitions as usize);
         // Only the current partition's encoded Elias–Fano directory is
         // needed in addition to the final heap representation.
@@ -357,16 +425,8 @@ impl DiskTable {
             num_partitions,
             l0_efs: l0_efs.into(),
             l1_groups,
-            mapped: if mmap && data_len != 0 {
-                // SAFETY: open_mmap requires exclusive control of the files.
-                // Gravel writes new temporary files, atomically renames them
-                // and only unlinks old runs. Bytes owns the read-only mapping.
-                Some(Bytes::from_owner(unsafe {
-                    memmap2::Mmap::map(&*data_file)?
-                }))
-            } else {
-                None
-            },
+            mapped,
+            buckets: None,
             mixed: footer.version == 3,
             points,
             data_file,
@@ -379,7 +439,7 @@ impl DiskTable {
         id: TableId,
         memtable: &Memtable,
     ) -> anyhow::Result<()> {
-        Self::build_from(dir, id, memtable, Build::Flush, Default::default()).await
+        Self::build_from(dir, id, memtable, Build::Flush, Default::default(), false).await
     }
 
     pub(crate) async fn build_from(
@@ -388,6 +448,7 @@ impl DiskTable {
         memtable: &Memtable,
         build: Build<'_>,
         blocks: crate::BlockOptions,
+        point_only: bool,
     ) -> anyhow::Result<()> {
         let (level, inputs, bottom) = match build {
             Build::Flush => (0, vec![], false),
@@ -437,119 +498,41 @@ impl DiskTable {
         let mut partition_footers = Vec::with_capacity(num_partitions as usize);
         let mut data_offset = 0u32;
         let mut index_offset = 0u32;
-        let mut previous = None;
-        let active_keys = memtable
-            .inner()
-            .keys()
-            .filter(|k| previous.replace(k.1) != Some(k.1))
-            .count() as u64;
-        let bound = inputs.iter().map(|t| t.key_count).sum::<u64>() + active_keys;
-        let mut filter = crate::links::FilterBuilder::new(bound)?;
-        let mut sigs = Vec::new();
-        let mut entries = Vec::with_capacity(28);
-        let mut encoder = Encoder::new(blocks)?;
-
-        for partition in 0..num_partitions {
-            let offset = index_offset;
-            sigs.clear();
-            let start = (partition, 0, Bytes::new(), 0);
-            let end = (partition + 1, 0, Bytes::new(), 0);
-            let mut current = memtable.inner().range(start..end).peekable();
-            let mut merge = Merge::start(&inputs, partition as usize).await?;
-            let mut next = merge.next().await?;
-            let mut pending = None;
-            loop {
-                entries.clear();
-                let mut fps = [0u16; 28];
-                let mut bytes = 0u64;
-                while entries.len() < 28 {
-                    let ((h, k, o), v) = if let Some(row) = pending.take() {
-                        row
-                    } else {
-                        // The sealed memtable is always newer than every run.
-                        let ordering = match (current.peek(), &next) {
-                            (Some(((.., h, k, o), _)), Some(((hash, key, ordinal), _))) => {
-                                (h, k, o).cmp(&(hash, key, ordinal))
-                            }
-                            (Some(_), None) => std::cmp::Ordering::Less,
-                            (None, Some(_)) => std::cmp::Ordering::Greater,
-                            (None, None) => break,
-                        };
-                        let ((h, k, o), mut v) = if ordering.is_gt() {
-                            std::mem::replace(&mut next, merge.next().await?).unwrap()
-                        } else {
-                            if ordering.is_eq() {
-                                next = merge.next().await?;
-                            }
-                            let ((_, h, k, o), v) = current.next().unwrap();
-                            ((*h, k.clone(), *o), v.clone())
-                        };
-                        if !inputs.is_empty() || bottom {
-                            if v.is_expired() {
-                                v = Value::Tombstone;
-                            }
-                            if bottom && matches!(v, Value::Tombstone) {
-                                continue;
-                            }
-                        }
-                        ((h, k, o), v)
-                    };
-                    let len = 14 + k.len() as u64 + v.size();
-                    if !entries.is_empty() && bytes + len > blocks.target_bytes as u64 {
-                        pending = Some(((h, k, o), v));
-                        break;
-                    }
-                    bytes += len;
-                    filter.insert(h);
-                    if entries.is_empty() {
-                        sigs.push(combine(h, o));
-                    }
-                    fps[entries.len()] = utils::fingerprint(h, o);
-                    row_bytes += len;
-                    entries.push((k, h, o, v));
-                }
-                if entries.is_empty() {
-                    break;
-                }
-                let l2_offset = data_offset;
-                let size = encoder
-                    .write(&mut data_writer, &entries, data_offset)
-                    .await?;
-                data_offset = data_offset
-                    .checked_add(size.try_into()?)
-                    .context("table exceeds 32-bit offsets")?;
-                let group = Group {
-                    l2_offset,
-                    num_entries: entries.len() as u8,
-                    fps,
-                    frame_bytes: [0; 3],
-                };
-                group.write(&mut index_writer).await?;
+        let (filter, key_count) = if point_only {
+            let mut keys = 0;
+            for partition in 0..num_partitions {
+                let part = buckets::write_partition(
+                    &mut data_writer,
+                    &mut index_writer,
+                    &mut data_offset,
+                    &mut index_offset,
+                    partition,
+                    memtable,
+                    &inputs,
+                    bottom,
+                )
+                .await?;
+                row_bytes += part.row_bytes;
+                keys += part.keys;
+                partition_footers.push(part.footer);
             }
-            let mut num_ef_bytes = 0;
-            if !sigs.is_empty() {
-                let bytes = sigs.len() * size_of::<Group>();
-                num_ef_bytes = u32::try_from(EF::build(&sigs).write(&mut index_writer).await?)?;
-                index_offset = index_offset
-                    .checked_add(bytes.try_into()?)
-                    .and_then(|n| n.checked_add(num_ef_bytes))
-                    .context("index too large")?;
-            }
-            if let Some(builder) = &mut encoder.points {
-                let bytes = builder.finish()?;
-                index_offset = index_offset
-                    .checked_add(bytes.len().try_into()?)
-                    .context("index too large")?;
-                index_writer.write_all(&bytes).await?;
-            }
-            partition_footers.push(PartitionIndexFooter {
-                offset,
-                num_groups: sigs.len().try_into()?,
-                num_ef_bytes,
-            });
-        }
-        drop(sigs);
-        let (filter, key_count) = filter.finish();
+            (Vec::new(), keys)
+        } else {
+            let (d, i, filter) = write_groups(
+                &mut data_writer,
+                &mut index_writer,
+                &mut partition_footers,
+                &mut row_bytes,
+                memtable,
+                &inputs,
+                bottom,
+                blocks,
+            )
+            .await?;
+            data_offset = d;
+            index_offset = i;
+            filter.finish()
+        };
         let filter_len = u32::try_from(filter.len() * 8)?;
         let partition_pos_offset = index_offset
             .checked_add(filter_len)
@@ -569,6 +552,7 @@ impl DiskTable {
             row_bytes,
             key_count,
             blocks,
+            point_only,
         )
         .await?;
 
@@ -593,6 +577,103 @@ impl DiskTable {
 
         Ok(())
     }
+}
+
+async fn write_groups(
+    data_writer: &mut BufWriter<File>,
+    index_writer: &mut BufWriter<CheckedIndex>,
+    partition_footers: &mut Vec<PartitionIndexFooter>,
+    row_bytes: &mut u64,
+    memtable: &Memtable,
+    inputs: &[Arc<DiskTable>],
+    bottom: bool,
+    blocks: crate::BlockOptions,
+) -> anyhow::Result<(u32, u32, crate::links::FilterBuilder)> {
+    let num_partitions = memtable.num_partitions;
+    let mut data_offset = 0u32;
+    let mut index_offset = 0u32;
+    let mut previous = None;
+    let active_keys = memtable
+        .inner()
+        .keys()
+        .filter(|k| previous.replace(k.1) != Some(k.1))
+        .count() as u64;
+    let bound = inputs.iter().map(|t| t.key_count).sum::<u64>() + active_keys;
+    let mut filter = crate::links::FilterBuilder::new(bound)?;
+    let mut sigs = Vec::new();
+    let mut entries = Vec::with_capacity(28);
+    let mut encoder = Encoder::new(blocks)?;
+
+    for partition in 0..num_partitions {
+        let offset = index_offset;
+        sigs.clear();
+        let mut rows = merge::Rows::start(partition, memtable, inputs, bottom).await?;
+        let mut pending = None;
+        loop {
+            entries.clear();
+            let mut fps = [0u16; 28];
+            let mut bytes = 0u64;
+            while entries.len() < 28 {
+                let ((h, k, o), v) = if let Some(row) = pending.take() {
+                    row
+                } else {
+                    let Some(row) = rows.next().await? else { break };
+                    row
+                };
+                let len = 14 + k.len() as u64 + v.size();
+                if !entries.is_empty() && bytes + len > blocks.target_bytes as u64 {
+                    pending = Some(((h, k, o), v));
+                    break;
+                }
+                bytes += len;
+                filter.insert(h);
+                if entries.is_empty() {
+                    sigs.push(combine(h, o));
+                }
+                fps[entries.len()] = utils::fingerprint(h, o);
+                *row_bytes += len;
+                entries.push((k, h, o, v));
+            }
+            if entries.is_empty() {
+                break;
+            }
+            let l2_offset = data_offset;
+            let size = encoder.write(data_writer, &entries, data_offset).await?;
+            data_offset = data_offset
+                .checked_add(size.try_into()?)
+                .context("table exceeds 32-bit offsets")?;
+            let group = Group {
+                l2_offset,
+                num_entries: entries.len() as u8,
+                fps,
+                frame_bytes: [0; 3],
+            };
+            group.write(index_writer).await?;
+        }
+        let mut num_ef_bytes = 0;
+        if !sigs.is_empty() {
+            let bytes = sigs.len() * size_of::<Group>();
+            num_ef_bytes = u32::try_from(EF::build(&sigs).write(index_writer).await?)?;
+            index_offset = index_offset
+                .checked_add(bytes.try_into()?)
+                .and_then(|n| n.checked_add(num_ef_bytes))
+                .context("index too large")?;
+        }
+        if let Some(builder) = &mut encoder.points {
+            let bytes = builder.finish()?;
+            index_offset = index_offset
+                .checked_add(bytes.len().try_into()?)
+                .context("index too large")?;
+            index_writer.write_all(&bytes).await?;
+        }
+        partition_footers.push(PartitionIndexFooter {
+            offset,
+            num_groups: sigs.len().try_into()?,
+            num_ef_bytes,
+        });
+    }
+    drop(sigs);
+    Ok((data_offset, index_offset, filter))
 }
 
 /// Hash the exact prefix accepted by each buffered write. Finalize after
@@ -871,6 +952,7 @@ async fn write_footer(
     row_bytes: u64,
     key_count: u64,
     blocks: crate::BlockOptions,
+    point_only: bool,
 ) -> anyhow::Result<u64> {
     let mut padding = [0; 57];
     padding[..4].copy_from_slice(b"BLM1");
@@ -884,7 +966,9 @@ async fn write_footer(
         points::Points::mark(&mut padding);
     }
     let footer = Footer {
-        version: if blocks.compression == crate::Compression::Zstd {
+        version: if point_only {
+            4
+        } else if blocks.compression == crate::Compression::Zstd {
             2
         } else {
             3
@@ -1313,6 +1397,16 @@ impl DiskTable {
         hash: u64,
         ordinal: u64,
     ) -> Option<GravelResult<Option<Value>>> {
+        if let Some(buckets) = &self.buckets {
+            if ordinal != 0 {
+                return Some(Err(crate::GravelError::PointOnly));
+            }
+            return Some(
+                buckets
+                    .get(self.mapped.as_ref(), key, hash)
+                    .map_err(Into::into),
+            );
+        }
         let index = self.points.as_ref()?;
         let map = self.mapped.as_ref()?;
         Some(index.get(map, key, hash, ordinal).map_err(Into::into))
@@ -1403,6 +1497,9 @@ impl DiskTable {
         o_max: u64,
         limit: Option<usize>,
     ) -> GravelResult<Vec<(u64, Value)>> {
+        if self.buckets.is_some() {
+            return Err(crate::GravelError::PointOnly);
+        }
         if o_min > o_max || limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -1622,6 +1719,7 @@ mod tests {
             id,
             dir.path().to_owned(),
             crate::IndexResidency::Full,
+            false,
             false,
             false,
         )

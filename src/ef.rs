@@ -37,7 +37,6 @@ pub struct EliasFanoU128 {
 }
 
 impl EliasFanoU128 {
-    #[cfg(feature = "bench-metrics")]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.lows.data.capacity() * size_of::<u64>()
             + self.highs.words.capacity() * size_of::<u64>()

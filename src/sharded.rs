@@ -105,6 +105,7 @@ struct Worker {
 /// Share with Arc. Each directory belongs to exactly one worker. Use close()
 /// for a synchronous handoff of all directory locks after outstanding jobs.
 pub struct ShardedDB {
+    point_only: bool,
     shards: usize,
     workers: Vec<Worker>,
     backends: Vec<IoBackend>,
@@ -145,8 +146,14 @@ impl ShardedDB {
         let lock = Arc::new(DB::lock_directory(dir).await?);
         let path = dir.join("SHARDS");
         let layout = format!(
-            "gravel-shards-v1 {} {}\n",
-            options.shards, options.db.num_partitions
+            "{} {} {}\n",
+            if options.db.point_only {
+                "gravel-buckets-v1"
+            } else {
+                "gravel-shards-v1"
+            },
+            options.shards,
+            options.db.num_partitions
         );
         if fs::try_exists(&path).await? {
             ensure!(
@@ -170,6 +177,7 @@ impl ShardedDB {
         }
 
         let mut db = Self {
+            point_only: options.db.point_only,
             shards: options.shards,
             workers: Vec::new(),
             backends: Vec::new(),
@@ -229,8 +237,15 @@ impl ShardedDB {
         rx.await.context("shard worker dropped response")?
     }
 
+    pub async fn get_key(&self, key: &Bytes) -> GravelResult<Option<Bytes>> {
+        self.get(key, 0).await
+    }
+
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
         let hash = utils::hash(key);
+        if self.point_only && ordinal != 0 {
+            return Err(GravelError::PointOnly);
+        }
         self.call(shard_for_hash(hash, self.shards), |tx| {
             Request::Get(key.clone(), hash, ordinal, tx)
         })
@@ -245,6 +260,9 @@ impl ShardedDB {
             .map(|_| Vec::with_capacity(points.len() / n))
             .collect();
         for (index, (key, ordinal)) in points.iter().enumerate() {
+            if self.point_only && *ordinal != 0 {
+                return Err(GravelError::PointOnly);
+            }
             let hash = utils::hash(key);
             let shard = shard_for_hash(hash, self.shards);
             groups[shard % n].push(Point {
@@ -284,6 +302,9 @@ impl ShardedDB {
         max: u64,
         limit: Option<usize>,
     ) -> GravelResult<Vec<(u64, Bytes)>> {
+        if self.point_only {
+            return Err(GravelError::PointOnly);
+        }
         self.call(self.shard_for(key), |tx| {
             Request::Scan(key.clone(), min, max, limit, tx)
         })

@@ -1,6 +1,7 @@
 # Read benchmarks
 
-See [plain puts, write-once read order and random advice](immutable.md),
+See [Hashbrown and B-tree memtables with writes, flushes and heap usage](memtables.md),
+[plain puts, write-once read order and random advice](immutable.md),
 [mapped fingerprints, offsets and LMDB](fingerprints.md),
 [automatic groups against v5 RawRows and LMDB](compact.md),
 [RawRows and Hybrid point-read profiles](hybrid.md),

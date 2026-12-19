@@ -122,12 +122,18 @@ format version. Repeated builds may safely put the same key again.
   keep just the hash portion of each wide Elias–Fano low value. It still
   compares the full key and ordinal. A later ordinal inside a group is
   valid even if the group's boundary has ordinal zero.
-- Once an active table reaches 256 rows it gets a blocked Bloom filter.
-  The filter stays with the sealed table. It costs roughly 1.33–2.67
-  bytes per distinct in-memory key/ordinal pair and grows geometrically
-  under the write lock. A negative check skips the B-tree. Tombstones
-  and expired entries still shadow disk values. These transient bytes
-  are outside `RunStats::index_bytes`.
+- Each active or sealed memtable uses one Hashbrown table per partition.
+  Gravel reuses the key hash and compares full keys on a match. A single
+  ordinal lives inline. Additional ordinals share a sorted vector until
+  an insertion would shift more than 128 rows, at which point that key
+  moves to a B-tree. Flush sorts references in one partition at a time
+  (16 bytes per distinct key in that partition on 64-bit systems).
+- At 256 distinct keys a blocked Bloom filter starts rejecting absent
+  keys before the hash lookup. It grows geometrically under the write
+  lock and stays with the sealed table. Budget roughly 1.33–2.67 bytes
+  per distinct key, including deleted and expired keys that shadow disk
+  values. Memtable allocations are outside `RunStats::index_bytes`.
+  See the [read, write, flush and heap measurements](benches/memtables.md).
 - For a disposable cache use `cache_limits` to bound runs per shard
   without rewriting immutable values during promotion. This trades
   additional probes and index space for less write amplification.

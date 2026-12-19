@@ -1,5 +1,9 @@
 # Plain puts, write-once keys and random reads
 
+These measurements use the B-tree memtable at `f319dda`. The current
+[Hashbrown memtable](memtables.md) retains the filter. The `read_order`
+control now bypasses it on Hashbrown and is labeled `unfiltered`.
+
 The biggest repeatable gain came from avoiding B-tree searches for
 keys absent from a busy memtable. This works for immutable objects and
 for databases with updates and deletes. A second change saves heap

@@ -132,3 +132,54 @@ async fn corrupt_raw_data_and_unknown_tags_return_errors() {
         assert!(db.get(&k, 7).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn mapped_fifo_slices_outlive_retirement_and_role_changes() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = ShardOptions::new(DBOptions::new(dir.path().into(), 4, 1 << 20, 1), 1);
+    opts.shards = 1;
+    opts.db.blocks.compression = Compression::Raw;
+    opts.db.blocks.target_bytes = 256;
+    opts.db.cache_limits = Some(gravel::CacheLimits {
+        max_runs: 2,
+        max_bytes: 1 << 20,
+    });
+    // SAFETY: the temporary directory is private and writes use Gravel.
+    let db = unsafe { ShardedDB::open_mmap(opts.clone()).await.unwrap() };
+    let key = Bytes::from("fifo");
+    let mut handles = Vec::new();
+    for i in 0..3 {
+        let mut batch = WriteBatch::new();
+        for j in 0..10 {
+            batch.set(
+                key.clone(),
+                i * 10 + j,
+                Bytes::from(vec![i as u8; 100]),
+                None,
+            );
+        }
+        db.update(batch).await.unwrap();
+        db.flush().await.unwrap();
+        handles.push(db.get(&key, i * 10).await.unwrap().unwrap());
+    }
+    assert!(db.get(&key, 0).await.unwrap().is_none());
+    let older = db.get(&key, 10).await.unwrap().unwrap();
+    assert_eq!(handles[1].as_ptr(), older.as_ptr());
+    let stats = db.run_stats(0).await.unwrap();
+    assert_eq!(stats.len(), 2);
+    assert_eq!(stats[0].index, gravel::ResidentIndex::Offsets);
+    db.close().await.unwrap();
+    // Read raw v3 files through the ordinary backend, including decoded caching.
+    opts.io = gravel::IoBackend::Positional;
+    opts.decoded_cache_bytes = 4096;
+    let db = ShardedDB::open(opts).await.unwrap();
+    let points: Vec<_> = (0..30).map(|i| (key.clone(), i)).collect();
+    for _ in 0..2 {
+        let values = db.get_many(&points).await.unwrap();
+        for (i, v) in values.into_iter().enumerate() {
+            assert_eq!(v, (i >= 10).then(|| handles[i / 10].clone()));
+        }
+    }
+    db.close().await.unwrap();
+    assert_eq!(handles[0], vec![0; 100]);
+}

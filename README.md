@@ -55,9 +55,10 @@ cache.close().await?;
   before entering Clockworker. The positional backend uses up to four blocking helpers per owner.
 - **Batching.** `get_many` sends one message per participating worker.
   Each owner handles windows of up to 32 points, combining probes for
-  the same data block in each round into a single read and decode. A
-  window uses up to two positional helper jobs or eight concurrent ring
-  reads. Independent messages can still read the same block. Results
+  the same data block in each round into a single read and decode. For
+  unmapped data, a window uses up to two positional helper jobs or eight
+  concurrent ring reads. Independent messages can still read the same
+  block. Results
   preserve order, duplicates and misses but can reflect different
   versions. A `WriteBatch` must
   target one logical shard. Check `shard_for` to partition independent
@@ -157,7 +158,9 @@ increasing index memory. Negative Zstandard levels favor encoding speed.
 With `Zstd`, set `target_bytes` to `usize::MAX` and `zstd_level` to 3 to restore the
 original write policy. Existing v2 runs remain readable under all
 policies. Reopening leaves them unchanged until compaction rewrites them.
-See the [LMDB comparison](benches/lmdb.md) for measurements.
+See [mapped reads against LMDB](benches/mmap.md) for throughput and
+file sizes and [the flush sweep](benches/lmdb.md#block-size-and-compression)
+for the effects of compression level and block size.
 
 ## Memory-mapped reads
 
@@ -357,8 +360,8 @@ assert_eq!(reopened.get(&"book".into(), 42).await?, Some("page".into()));
 replacement upgrades the manifest to v3 because file IDs no longer imply
 visibility order. Older binaries reject v3. Back up before upgrading.
 The WAL remains v2. Immutable runs may be v2 or v3 independently
-of the manifest version. Older runs without a
-decoded length are readable but excluded from automatic merges. A
+of the manifest version. Older runs without a decoded length are readable
+but excluded from automatic merges. A
 successful manual compaction rewrites them with the new metadata.
 There is no migration from the original prototype. Keep partitions fixed.
 Use disposable data until the format stabilizes. TTLs saturate at the

@@ -39,6 +39,12 @@ has additional requirements. The following are proposed release gates.
   Exercise backpressure and shutdown under load. Verify that steady-state
   resource use stabilizes. The per-shard file budget and per-worker decoded
   payload limit alone cannot guarantee a bound on physical usage.
+- **Mapped data.** Before enabling mmap, verify that external cleanup,
+  restore and maintenance jobs can never truncate or change a published
+  file in place. Exercise FIFO retirement while clients hold slices.
+  Measure bytes pinned by unlinked files, page faults, owner stalls and
+  reclaim after the last slice is dropped. Keep the ordinary backend
+  available for workloads with unpredictable cold reads.
 - **Service behavior.** Replay representative sizes, reuse distances, skew
   and concurrency on the intended SSD, including a working set larger than
   RAM. Measure throughput and p50/p95/p99 latency during flushes, eviction

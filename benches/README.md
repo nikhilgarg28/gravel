@@ -1,6 +1,7 @@
 # Read benchmarks
 
-See [Gravel and LMDB](lmdb.md), [bottommost versus all offsets](residency.md) and
+See [mmap, adaptive compression and owner-local reads](mmap.md),
+[the earlier LMDB comparison](lmdb.md), [bottommost versus all offsets](residency.md) and
 [tiered compaction, residency and a 1 GiB working set](tiers.md).
 
 Run from the repository root on an otherwise idle host.

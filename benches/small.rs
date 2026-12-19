@@ -78,12 +78,88 @@ async fn write_trials(size: usize, quick: bool) -> Result<()> {
     Ok(())
 }
 
+// Reopen the very same files with and without the interleaved Bloom
+// filters. Time only the local loop. Alternate order for each trace.
+async fn filters(size: usize, quick: bool, indexed: bool) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let per_run = if quick { 1024 } else { 1 << 17 };
+    let count = if quick { 128 } else { 1 << 15 };
+    let mut opts = ShardOptions::new(DBOptions::new(dir.path().into(), 4, 128 << 20, 32), 1);
+    opts.shards = 1;
+    opts.io = IoBackend::Positional;
+    opts.db.compaction = gravel::Compaction::Manual;
+    opts.db.blocks.compression = Compression::Raw;
+    opts.db.blocks.point_index = indexed;
+    let db = open(opts.clone()).await?;
+    for run in 0..8 {
+        let mut b = WriteBatch::new();
+        for i in run * per_run..(run + 1) * per_run {
+            b.set(key(i), 0, value(i, size), None);
+        }
+        db.update(b).await?;
+        db.flush().await?;
+    }
+    db.close().await?;
+    println!("value_bytes,rows_per_run,indexed,trial,linked,case,keys,elapsed_ns,keys_s");
+    let mut order = [false, true];
+    for trial in 1..=if quick { 1 } else { 6 } {
+        for linked in order {
+            opts.db.link_runs = linked;
+            let db = open(opts.clone()).await?;
+            let stats = db.run_stats(0).await?;
+            assert_eq!(stats.len(), 8);
+            for case in ["newest", "oldest", "uniform", "miss"] {
+                let ids: Vec<_> = (0..count)
+                    .map(|i| {
+                        let j = hash((trial * count + i) as u64) as usize;
+                        match case {
+                            "newest" => 7 * per_run + j % per_run,
+                            "oldest" => j % per_run,
+                            "miss" => 8 * per_run + j % per_run,
+                            _ => j % (8 * per_run),
+                        }
+                    })
+                    .collect();
+                let keys: Vec<_> = ids.iter().map(|&i| key(i)).collect();
+                let (elapsed, values) = db
+                    .shard(0)?
+                    .read_on_owner(async move |r| {
+                        for k in keys.iter().take(2048) {
+                            std::hint::black_box(r.get(k, 0).await?);
+                        }
+                        let mut values = Vec::with_capacity(keys.len());
+                        let start = Instant::now();
+                        for k in &keys {
+                            values.push(r.get(k, 0).await?);
+                        }
+                        Ok((start.elapsed().as_nanos(), values))
+                    })
+                    .await?;
+                assert_eq!(values.len(), count);
+                for (i, v) in ids.into_iter().zip(values) {
+                    assert_eq!(v, (case != "miss").then(|| value(i, size)));
+                }
+                let rate = count as u128 * 1_000_000_000 / elapsed;
+                println!(
+                    "{size},{per_run},{indexed},{trial},{linked},{case},{count},{elapsed},{rate}"
+                );
+            }
+            db.close().await?;
+        }
+        order.reverse();
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let quick = flag("--quick") || flag("--test");
     let size = if flag("--64") { 64 } else { 256 };
+    if flag("--filters") {
+        return filters(size, quick, flag("--indexed")).await;
+    }
     if flag("--writes") {
         return write_trials(size, quick).await;
     }

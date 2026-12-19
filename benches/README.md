@@ -1,6 +1,7 @@
 # Read benchmarks
 
-See [mmap, adaptive compression and owner-local reads](mmap.md),
+See [small point reads and run filtering](small.md),
+[mmap, adaptive compression and owner-local reads](mmap.md),
 [the earlier LMDB comparison](lmdb.md), [bottommost versus all offsets](residency.md) and
 [tiered compaction, residency and a 1 GiB working set](tiers.md).
 

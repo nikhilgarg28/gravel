@@ -6,12 +6,12 @@ use crate::disk::DiskTable;
 use std::sync::Arc;
 
 #[inline]
-fn bucket(hash: u64, words: usize) -> usize {
+pub(crate) fn bucket(hash: u64, words: usize) -> usize {
     (((hash >> 32) * words as u64) >> 32) as usize
 }
 
 #[inline]
-fn bits(hash: u64) -> u64 {
+pub(crate) fn bits(hash: u64) -> u64 {
     let mut mask = 0;
     for shift in [0, 6, 12, 18, 24] {
         mask |= 1u64 << ((hash >> shift) & 63);

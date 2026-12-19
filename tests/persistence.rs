@@ -586,3 +586,47 @@ async fn snapshots_and_new_writes_survive_rewrite() {
         150
     );
 }
+
+#[tokio::test]
+async fn large_memtable_shadows_disk_before_and_after_wal_replay() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let opts = options(&dir);
+    let key = |i: u64| Bytes::copy_from_slice(&i.to_le_bytes());
+    let db = DB::open(opts.clone()).await?;
+    let mut base = WriteBatch::new();
+    for i in 0..2048 {
+        base.put(key(i), "base".into());
+    }
+    db.update(base).await?;
+    db.flush().await?;
+    for start in (0..2048).step_by(128) {
+        let mut changes = WriteBatch::new();
+        for i in start..start + 128 {
+            match i % 4 {
+                0 => changes.remove(key(i)),
+                1 => changes.set(key(i), 0, "expired".into(), Some(0)),
+                2 => changes.put(key(i), "new".into()),
+                _ => (),
+            }
+        }
+        db.update(changes).await?;
+    }
+    let mut current = db;
+    for reopen in [false, true] {
+        if reopen {
+            drop(current);
+            current = DB::open(opts.clone()).await?;
+        }
+        for i in 0..2048 {
+            let want = match i % 4 {
+                2 => Some(Bytes::from("new")),
+                3 => Some(Bytes::from("base")),
+                _ => None,
+            };
+            assert_eq!(current.get_key(&key(i)).await?, want);
+            let rows = current.scan(&key(i), 0, 0, None).await?;
+            assert_eq!(rows, want.into_iter().map(|v| (0, v)).collect::<Vec<_>>());
+        }
+    }
+    Ok(())
+}

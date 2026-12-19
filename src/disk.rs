@@ -14,6 +14,15 @@ use tokio::fs::File;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use uuid::Uuid;
 
+// SAFETY: the caller enforces the open_mmap immutability contract.
+unsafe fn random_map(file: &std::fs::File) -> std::io::Result<memmap2::Mmap> {
+    // SAFETY: the mapped file stays immutable, including after unlink.
+    let map = unsafe { memmap2::Mmap::map(file)? };
+    #[cfg(unix)]
+    map.advise(memmap2::Advice::Random)?;
+    Ok(map)
+}
+
 pub struct DiskTable {
     incarnation: u64,
     pub(crate) last_use: std::sync::atomic::AtomicU64,
@@ -353,9 +362,7 @@ impl DiskTable {
         let mapped = if mmap && data_len != 0 {
             // SAFETY: open_mmap requires exclusive control of the files.
             // Gravel only unlinks old runs. Bytes owns the read-only mapping.
-            Some(Bytes::from_owner(unsafe {
-                memmap2::Mmap::map(&*data_file)?
-            }))
+            Some(Bytes::from_owner(unsafe { random_map(&data_file)? }))
         } else {
             None
         };
@@ -498,6 +505,10 @@ impl DiskTable {
                 bottom,
             ),
         };
+        let inputs = inputs
+            .into_iter()
+            .map(merge::Source::new)
+            .collect::<std::io::Result<Vec<_>>>()?;
         let mut row_bytes = 0u64;
         tokio::fs::create_dir_all(&dir).await?;
         tokio::fs::create_dir_all(dir.join("tmp")).await?;
@@ -616,7 +627,7 @@ async fn write_groups(
     partition_footers: &mut Vec<PartitionIndexFooter>,
     row_bytes: &mut u64,
     memtable: &Memtable,
-    inputs: &[Arc<DiskTable>],
+    inputs: &[merge::Source],
     bottom: bool,
     blocks: crate::BlockOptions,
 ) -> anyhow::Result<(u32, u32, crate::links::FilterBuilder)> {
@@ -629,7 +640,7 @@ async fn write_groups(
         .keys()
         .filter(|k| previous.replace(k.1) != Some(k.1))
         .count() as u64;
-    let bound = inputs.iter().map(|t| t.key_count).sum::<u64>() + active_keys;
+    let bound = inputs.iter().map(|t| t.table.key_count).sum::<u64>() + active_keys;
     let mut filter = crate::links::FilterBuilder::new(bound)?;
     let mut sigs = Vec::new();
     let mut entries = Vec::with_capacity(28);
@@ -1181,7 +1192,9 @@ impl DiskTable {
         let key = key.clone();
         let select =
             move |k: &[u8], o| (k == key.as_ref() && (min..=max).contains(&o)).then_some(o);
-        let (rows, block) = self.read_selected(group, capacity, select).await?;
+        let (rows, block) = self
+            .read_selected(group, self.mapped.as_ref(), capacity, select)
+            .await?;
         if let Some(block) = block {
             crate::block_cache::insert(cache_key, block);
         }
@@ -1191,12 +1204,13 @@ impl DiskTable {
     async fn read_selected<T: Send + 'static>(
         &self,
         group: &Group,
+        mapping: Option<&Bytes>,
         capacity: usize,
         select: impl Fn(&[u8], u64) -> Option<T> + Send + 'static,
     ) -> anyhow::Result<(Vec<(T, Value)>, Option<Block>)> {
         #[cfg(feature = "bench-metrics")]
         crate::metrics::record(|m| m.reads += 1);
-        let frame = Frame::new(self, group);
+        let frame = Frame::new(self, group, mapping);
         let count = group.count() as usize;
         if frame.mapped.is_some() || crate::IoBackend::current() == crate::IoBackend::Inline {
             return frame.read(|bytes| frame.decode(bytes, count, capacity, select));
@@ -1223,11 +1237,11 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(table: &DiskTable, group: &Group) -> Self {
+    fn new(table: &DiskTable, group: &Group, mapping: Option<&Bytes>) -> Self {
         let [a, b, c] = group.frame_bytes;
         Self {
             file: table.data_file.clone(),
-            mapped: table.mapped.clone(),
+            mapped: mapping.cloned(),
             version: table.version,
             offset: group.l2_offset.into(),
             size: if matches!(table.version, 5 | 7)
@@ -1798,7 +1812,6 @@ mod tests {
     use crate::memtable::Memtable;
     use crate::table::{TableId, Value};
     use bytes::Bytes;
-    use std::collections::BTreeMap;
     use std::num::NonZeroU32;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tempfile::TempDir;
@@ -1886,17 +1899,13 @@ mod tests {
         num_partitions: u64,
         entries: Vec<((Bytes, u64), Value)>,
     ) -> Memtable {
-        let mut data = BTreeMap::new();
-        for ((key, ordinal), value) in entries {
-            let partition = utils::partition(&key, num_partitions);
-            let key_hash = utils::hash(&key);
-            data.insert((partition, key_hash, key, ordinal), value);
-        }
-        Memtable {
-            id,
-            num_partitions,
-            data,
-        }
+        let mut table = Memtable::new(id, num_partitions);
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|((key, ordinal), value)| (key, ordinal, value))
+            .collect();
+        table.apply(&entries);
+        table
     }
 
     #[test]

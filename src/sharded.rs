@@ -90,7 +90,7 @@ type Matches = Vec<(usize, Option<Bytes>)>;
 enum Request {
     Local(LocalRead),
     Stats(Reply<Vec<crate::RunStats>>),
-    Many(Vec<Point>, bool, Reply<Matches>),
+    Many(Vec<Point>, Reply<Matches>),
     Get(Bytes, u64, u64, Reply<Option<Bytes>>),
     Scan(Bytes, u64, u64, Option<usize>, Reply<Vec<(u64, Bytes)>>),
     Update(WriteBatch, Reply<()>),
@@ -240,23 +240,6 @@ impl ShardedDB {
     /// Scatter independent point reads in one message per participating worker.
     /// Preserves input order and duplicates. Does not promise a shared snapshot.
     pub async fn get_many(&self, points: &[(Bytes, u64)]) -> GravelResult<Vec<Option<Bytes>>> {
-        self.batch(points, true).await
-    }
-
-    #[cfg(feature = "bench-lmdb")]
-    #[doc(hidden)]
-    pub async fn bench_unhinted(
-        &self,
-        points: &[(Bytes, u64)],
-    ) -> GravelResult<Vec<Option<Bytes>>> {
-        self.batch(points, false).await
-    }
-
-    async fn batch(
-        &self,
-        points: &[(Bytes, u64)],
-        hints: bool,
-    ) -> GravelResult<Vec<Option<Bytes>>> {
         let n = self.workers.len();
         let mut groups: Vec<Vec<Point>> = (0..n)
             .map(|_| Vec::with_capacity(points.len() / n))
@@ -280,7 +263,7 @@ impl ShardedDB {
             let (tx, rx) = oneshot::channel();
             worker
                 .tx
-                .send((0, Request::Many(group, hints, tx)))
+                .send((0, Request::Many(group, tx)))
                 .await
                 .map_err(|_| anyhow::anyhow!("shard worker stopped"))?;
             replies.push(rx);
@@ -476,7 +459,7 @@ async fn serve(
                         let _ = tx.send(Ok(None));
                         continue;
                     };
-                    if let Some(value) = db.try_resident(&key, hash, ordinal, false) {
+                    if let Some(value) = db.try_resident(&key, hash, ordinal) {
                         let _ = tx.send(Ok(value));
                         continue;
                     }
@@ -503,12 +486,12 @@ async fn serve(
                     )));
                     continue;
                 }
-                if let Request::Many(points, hints, tx) = op {
+                if let Request::Many(points, tx) = op {
                     let snapshot = shards.clone();
                     drop(foreground.spawn(wake::local(
                         async move {
                             let _permit = permit;
-                            let _ = tx.send(read_many(&snapshot, points, hints).await);
+                            let _ = tx.send(read_many(&snapshot, points).await);
                         },
                         remote.clone(),
                     )));
@@ -570,11 +553,7 @@ async fn serve(
         .await
 }
 
-async fn read_many(
-    shards: &[Option<Rc<DB>>],
-    work: Vec<Point>,
-    hints: bool,
-) -> GravelResult<Matches> {
+async fn read_many(shards: &[Option<Rc<DB>>], work: Vec<Point>) -> GravelResult<Matches> {
     let mut out = Vec::with_capacity(work.len());
     // Keep the fast path allocation-free for resident lookups. Bound
     // outstanding disk probes independently of the caller's batch width.
@@ -585,7 +564,7 @@ async fn read_many(
                 out.push((p.index, None));
                 continue;
             };
-            if let Some(value) = db.try_resident(&p.key, p.hash, p.ordinal, hints) {
+            if let Some(value) = db.try_resident(&p.key, p.hash, p.ordinal) {
                 out.push((p.index, value));
             } else {
                 misses.push(async move {
@@ -598,7 +577,7 @@ async fn read_many(
             out.push(misses.pop().unwrap().await?);
         } else if !misses.is_empty() {
             let reads = futures::future::try_join_all(misses);
-            out.extend(crate::disk::batch::drive(reads, hints).await?);
+            out.extend(crate::disk::batch::drive(reads).await?);
         }
         if out.len() % 64 == 0 {
             clockworker::yield_maybe().await;

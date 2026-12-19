@@ -45,7 +45,7 @@ impl Lmdb {
 
 enum Engine<'a> {
     Gravel(&'a ShardedDB),
-    Unhinted(&'a ShardedDB),
+    Owner(&'a ShardedDB),
     Direct(&'a Lmdb),
     Async(&'a Arc<Lmdb>),
 }
@@ -59,7 +59,19 @@ impl Engine<'_> {
                     Ok(db.get_many(points).await?)
                 }
             }
-            Self::Unhinted(db) => Ok(db.bench_unhinted(points).await?),
+            Self::Owner(db) => {
+                let client = db.shard(db.shard_for(&points[0].0))?;
+                let owned = points.to_vec();
+                Ok(client
+                    .read_on_owner(async move |reader| {
+                        let mut out = Vec::with_capacity(owned.len());
+                        for (k, o) in owned {
+                            out.push(reader.get(&k, o).await?);
+                        }
+                        Ok(out)
+                    })
+                    .await?)
+            }
             Self::Direct(db) => db.read(points),
             Self::Async(db) => {
                 let keys = points.to_vec();
@@ -211,11 +223,16 @@ async fn run(size: usize, quick: bool) -> Result<()> {
         }
     }
     let lm_size = std::fs::metadata(path.join("data.mdb"))?.len();
-    let probes = std::env::args().any(|a| a == "--probes");
-    for (case, width) in [("single", 1), ("batch", 64), ("repeat8", 64), ("miss", 64)] {
-        if probes && case != "batch" {
-            continue;
+    let mut cases = vec![("single", 1), ("batch", 64), ("repeat8", 64), ("miss", 64)];
+    let mut by_shard = vec![Vec::new(); 16];
+    if std::env::args().any(|a| a == "--owner") {
+        for i in 0..n {
+            by_shard[db.shard_for(&key(i as u64))].push(i);
         }
+        by_shard.retain(|group| !group.is_empty());
+        cases.push(("owner", 64));
+    }
+    for (case, width) in cases {
         let count = if quick {
             256
         } else {
@@ -233,27 +250,31 @@ async fn run(size: usize, quick: bool) -> Result<()> {
             } else {
                 j
             };
-            let id = xxh3_64(&(pos as u64).to_le_bytes()) as usize % n;
+            let hash = xxh3_64(&(pos as u64).to_le_bytes()) as usize;
+            let id = if case == "owner" {
+                let bucket = &by_shard[j / width % by_shard.len()];
+                bucket[hash % bucket.len()]
+            } else {
+                hash % n
+            };
             let miss = case == "miss";
             points.push((key((id + if miss { n } else { 0 }) as u64), 0));
             checks.push((!miss).then_some(hashes[id]));
         }
-        let mut engines = if probes {
-            vec![
-                ("gravel", Engine::Gravel(&db)),
-                ("unhinted", Engine::Unhinted(&db)),
-            ]
-        } else {
-            vec![
-                ("gravel", Engine::Gravel(&db)),
-                ("lmdb_direct", Engine::Direct(&lm)),
-                ("lmdb_async", Engine::Async(&lm)),
-            ]
-        };
+        let mut engines = vec![
+            ("gravel", Engine::Gravel(&db)),
+            ("lmdb_direct", Engine::Direct(&lm)),
+            ("lmdb_async", Engine::Async(&lm)),
+        ];
+        if case == "owner" {
+            engines.push(("gravel_owner", Engine::Owner(&db)));
+        }
         for trial in 1..=if quick {
             1
-        } else if probes {
-            12
+        } else if case == "owner" {
+            8
+        } else if case == "batch" {
+            9
         } else {
             3
         } {
@@ -287,7 +308,7 @@ async fn run(size: usize, quick: bool) -> Result<()> {
                 };
                 times.sort_unstable();
                 let rate = count as u128 * 1_000_000_000 / elapsed;
-                let (disk, heap) = if *name == "gravel" || *name == "unhinted" {
+                let (disk, heap) = if name.starts_with("gravel") {
                     (files, groups)
                 } else {
                     (lm_size, 0)

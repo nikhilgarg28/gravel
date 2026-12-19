@@ -63,8 +63,9 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "clockworker"
-version = "0.2.3"
-source = "git+https://github.com/nikhilgarg28/clockworker?rev=68ce1b45a4fffb7a98598d595ed931f6e4397cbb#68ce1b45a4fffb7a98598d595ed931f6e4397cbb"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78a1786591cfcb0cb43c6b9caf5625a49f4cd29c10d625c697b6a5848214504c"
 dependencies = [
  "futures",
  "futures-util",
@@ -214,7 +215,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gravel"
+name = "gravel-db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -373,9 +374,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.16"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

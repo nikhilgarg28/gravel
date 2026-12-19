@@ -74,7 +74,20 @@ async fn run(size: usize, quick: bool) -> Result<()> {
     let root = dir.path().join("gravel");
     let mut opts = ShardOptions::new(DBOptions::new(root, 4, 128 << 20, 8), 4);
     opts.shards = 16;
-    opts.io = IoBackend::Positional;
+    opts.io = if std::env::args().any(|s| s == "--inline") {
+        IoBackend::Inline
+    } else if std::env::args().any(|s| s == "--ring") {
+        IoBackend::IoUring
+    } else {
+        IoBackend::Positional
+    };
+    if std::env::args().any(|s| s == "--legacy-blocks") {
+        opts.db.blocks = gravel::BlockOptions {
+            target_bytes: usize::MAX,
+            zstd_level: 3,
+        };
+    }
+    eprintln!("Gravel {:?}, {:?}", opts.io, opts.db.blocks);
     let db = ShardedDB::open(opts.clone()).await?;
     let path = dir.path().join("lmdb");
     std::fs::create_dir(&path)?;

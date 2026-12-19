@@ -269,10 +269,14 @@ async fn read_page(file: Arc<std::fs::File>, offset: u64, size: usize) -> anyhow
     if crate::IoBackend::current() == crate::IoBackend::IoUring {
         return crate::io_backend::ring_read(&file, offset, size).await;
     }
-    tokio::task::spawn_blocking(move || {
+    let read = move || {
         let mut page = vec![0; size];
         read_at(&file, &mut page, offset)?;
         Ok(page)
-    })
-    .await?
+    };
+    if crate::IoBackend::current() == crate::IoBackend::Inline {
+        read()
+    } else {
+        tokio::task::spawn_blocking(read).await?
+    }
 }

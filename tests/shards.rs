@@ -421,10 +421,18 @@ async fn default_layout_keeps_runs_local_to_active_shards() {
 #[tokio::test]
 async fn batches_resolve_newer_markers_and_older_blocks_across_windows() {
     use gravel::{IndexResidency, IoBackend};
-    for policy in [
-        IndexResidency::Bottommost,
-        IndexResidency::Offsets { min_level: 0 },
-        IndexResidency::Paged { min_level: 0 },
+    for (policy, backend) in [
+        (IndexResidency::Bottommost, IoBackend::Positional),
+        (
+            IndexResidency::Offsets { min_level: 0 },
+            IoBackend::Positional,
+        ),
+        (
+            IndexResidency::Paged { min_level: 0 },
+            IoBackend::Positional,
+        ),
+        (IndexResidency::Bottommost, IoBackend::Inline),
+        (IndexResidency::Paged { min_level: 0 }, IoBackend::Inline),
     ] {
         let dir = TempDir::new().unwrap();
         let mut opts = options(&dir);
@@ -433,9 +441,10 @@ async fn batches_resolve_newer_markers_and_older_blocks_across_windows() {
         opts.db.index_residency = policy;
         opts.db.blocks.target_bytes = 256;
         opts.db.max_memtable_size = 1 << 20;
-        opts.io = IoBackend::Positional;
+        opts.io = backend;
         opts.decoded_cache_bytes = 16 << 10;
         let db = ShardedDB::open(opts).await.unwrap();
+        assert_eq!(db.io_backends(), &[backend]);
         let key = Bytes::from("ordinals");
         let mut old = WriteBatch::new();
         let mut newer = WriteBatch::new();

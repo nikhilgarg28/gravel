@@ -30,6 +30,8 @@ pub use table::{ROTable, Table, TableId, Value, WriteBatch};
 /// Actual fingerprint storage of a published run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResidentIndex {
+    /// Direct hash buckets. No other resident lookup structure.
+    Buckets,
     Full,
     Offsets,
     Paged,
@@ -49,5 +51,8 @@ pub struct RunStats {
     pub group_bytes: usize,
     /// Payload bytes of the optional in-memory row hash table.
     pub point_bytes: usize,
+    /// Resident index allocations including partition directories and a
+    /// share of any interleaved filter. Excludes page cache and run handles.
+    pub index_bytes: usize,
     pub index: ResidentIndex,
 }

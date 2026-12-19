@@ -102,6 +102,10 @@ impl Points {
         Ok(Some(Arc::new(Self(tables))))
     }
 
+    pub fn heap_bytes(&self) -> usize {
+        self.bytes() + self.0.capacity() * size_of::<Box<[u8]>>()
+    }
+
     pub fn bytes(&self) -> usize {
         self.0.iter().map(|t| t.len()).sum()
     }

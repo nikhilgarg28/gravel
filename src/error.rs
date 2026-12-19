@@ -4,6 +4,8 @@ pub type GravelResult<T> = std::result::Result<T, GravelError>;
 
 #[derive(Debug, Error)]
 pub enum GravelError {
+    #[error("point-only databases do not support scans or nonzero ordinals")]
+    PointOnly,
     #[error("key belongs to a different logical shard")]
     WrongShard,
     #[error("an atomic batch must belong to one logical shard")]

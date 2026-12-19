@@ -28,6 +28,7 @@ impl Drop for DirectoryLock {
 }
 
 struct Inner {
+    point_only: bool,
     writer: Mutex<Writer>,
     // Serialize builds in seal order without holding the writer lock during compression.
     builder: Mutex<()>,
@@ -79,6 +80,15 @@ impl DB {
             !options.blocks.point_index || options.blocks.compression == crate::Compression::Raw,
             "point indexes require raw blocks"
         );
+        if options.point_only {
+            ensure!(options.mmap, "point-only databases require open_mmap");
+            ensure!(
+                !options.link_runs
+                    && !options.blocks.point_index
+                    && options.blocks.compression == crate::Compression::Raw,
+                "point-only databases require unlinked raw buckets"
+            );
+        }
         ensure!(options.blocks.target_bytes > 0, "zero block target");
         ensure!(
             zstd::compression_level_range().contains(&options.blocks.zstd_level),
@@ -161,6 +171,10 @@ impl DB {
             for &id in &manifest.sealed_memtable_ids {
                 let (entries, end_crc) = Wal::open(dir.join(format!("{id}.wal")), crc).await?;
                 let mut sealed = Memtable::new(id, options.num_partitions);
+                ensure!(
+                    !options.point_only || entries.iter().all(|e| e.1 == 0),
+                    "unexpected WAL ordinal"
+                );
                 sealed.apply(&entries);
                 let sealed = Arc::new(sealed);
                 pending.push_back((sealed, end_crc));
@@ -174,6 +188,10 @@ impl DB {
             )
             .await?;
             let mut active = Memtable::new(id, options.num_partitions);
+            ensure!(
+                !options.point_only || entries.iter().all(|e| e.1 == 0),
+                "unexpected WAL ordinal"
+            );
             active.apply(&entries);
             (manifest, wal, bytes, active)
         } else {
@@ -188,7 +206,7 @@ impl DB {
             }
             let id = TableId::from_u64(1);
             let manifest = ManifestData {
-                version: 2,
+                version: if options.point_only { 4 } else { 2 },
                 options: options.clone(),
                 table_ids: Vec::new(),
                 active_memtable_id: Some(id),
@@ -273,6 +291,7 @@ impl DB {
         }
         let sealed = Arc::new(pending.iter().map(|(m, _)| m.clone()).collect());
         let db = Self(Arc::new(Inner {
+            point_only: options.point_only,
             writer: Mutex::new(Writer {
                 manifest,
                 wal,
@@ -296,14 +315,7 @@ impl DB {
     /// Published immutable runs, oldest first. Reading these counters never
     /// forces publication or reads index pages from disk.
     pub async fn run_stats(&self) -> Vec<crate::RunStats> {
-        self.0
-            .view
-            .read()
-            .await
-            .runs
-            .tables()
-            .map(|t| t.stats())
-            .collect()
+        self.0.view.read().await.runs.stats()
     }
 
     /// Sync all prior writes and wait for their publication as immutable tables.
@@ -325,7 +337,7 @@ impl DB {
         Ok(())
     }
 
-    /// Flush and rewrite all runs into one v2 table. Working memory includes
+    /// Flush and rewrite all runs into one table. Working memory includes
     /// the largest partition. For disposable FIFO caches use flush instead.
     pub async fn compact(&self) -> GravelResult<()> {
         let db = self.0.clone();
@@ -333,6 +345,11 @@ impl DB {
             .await
             .context("compaction task stopped")??;
         Ok(())
+    }
+
+    /// Look up the value for a plain key.
+    pub async fn get_key(&self, key: &Bytes) -> GravelResult<Option<Bytes>> {
+        self.get(key, 0).await
     }
 
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
@@ -347,6 +364,9 @@ impl DB {
         hash: u64,
         ordinal: u64,
     ) -> Option<GravelResult<Option<Bytes>>> {
+        if self.0.point_only && ordinal != 0 {
+            return Some(Err(GravelError::PointOnly));
+        }
         let view = self.0.view.try_read().ok()?;
         if let Some(v) = view.memory(key, hash, ordinal) {
             return Some(Ok(v.into_data()));
@@ -370,6 +390,9 @@ impl DB {
         hash: u64,
         ordinal: u64,
     ) -> GravelResult<Option<Bytes>> {
+        if self.0.point_only && ordinal != 0 {
+            return Err(GravelError::PointOnly);
+        }
         let runs = {
             let view = self.0.view.read().await;
             if let Some(v) = view.memory(key, hash, ordinal) {
@@ -396,6 +419,9 @@ impl DB {
         max: u64,
         limit: Option<usize>,
     ) -> GravelResult<Vec<(u64, Bytes)>> {
+        if self.0.point_only {
+            return Err(GravelError::PointOnly);
+        }
         if min > max || limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -522,6 +548,7 @@ impl Inner {
                 bottom: span.start == 0,
             },
             options.blocks,
+            options.point_only,
         )
         .await?;
         let table = DiskTable::open_for_db(id, &options, bottom_index).await?;
@@ -531,7 +558,7 @@ impl Inner {
             let mut writer = self.writer.lock().await;
             writer.check()?;
             let mut next = writer.manifest.clone();
-            next.version = 3;
+            next.version = next.version.max(3);
             let retired: Vec<_> = next.table_ids.splice(span, [id]).collect();
             writer.record(next.publish().await)?;
             self.view.write().await.runs = Arc::new(replacement);
@@ -602,6 +629,7 @@ impl Inner {
                         &sealed,
                         crate::disk::Build::Full(&current),
                         options.blocks,
+                        options.point_only,
                     )
                     .await?;
                 } else {
@@ -611,6 +639,7 @@ impl Inner {
                         &sealed,
                         crate::disk::Build::Flush,
                         options.blocks,
+                        options.point_only,
                     )
                     .await?;
                 }
@@ -690,7 +719,10 @@ impl Table for DB {
         if batch.is_empty() {
             return Ok(());
         }
-        for (key, _, value) in batch.entries() {
+        for (key, ordinal, value) in batch.entries() {
+            if self.0.point_only && *ordinal != 0 {
+                return Err(GravelError::PointOnly);
+            }
             if key.len() > u16::MAX as usize || value.size() > u32::MAX as u64 {
                 return Err(anyhow::anyhow!("entry exceeds table format limits").into());
             }

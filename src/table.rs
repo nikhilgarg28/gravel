@@ -139,6 +139,15 @@ impl WriteBatch {
         self.entries.push((key, ordinal, value));
     }
 
+    /// Insert or replace the value for a plain key.
+    pub fn put(&mut self, key: Bytes, value: Bytes) {
+        self.set(key, 0, value, None);
+    }
+
+    pub fn remove(&mut self, key: Bytes) {
+        self.delete(key, 0);
+    }
+
     /// Add a set operation with optional TTL (in seconds from now)
     pub fn set(&mut self, key: Bytes, ordinal: u64, value: Bytes, ttl_seconds: Option<u32>) {
         let expiry = ttl_seconds.and_then(|ttl| {

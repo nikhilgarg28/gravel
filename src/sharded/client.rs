@@ -7,6 +7,7 @@ pub struct ShardClient<'a> {
     tx: &'a mpsc::Sender<(usize, Request)>,
     shard: usize,
     count: usize,
+    point_only: bool,
 }
 
 /// A read-only view available only for the duration of an owner callback.
@@ -15,6 +16,7 @@ pub struct ShardReader<'a> {
     db: Option<&'a DB>,
     shard: usize,
     count: usize,
+    point_only: bool,
 }
 
 fn checked_hash(key: &Bytes, shard: usize, count: usize) -> GravelResult<u64> {
@@ -35,6 +37,7 @@ impl ShardedDB {
             tx: &self.workers[shard % self.workers.len()].tx,
             shard,
             count: self.shards,
+            point_only: self.point_only,
         })
     }
 }
@@ -48,6 +51,9 @@ impl ShardClient<'_> {
         ordinal: u64,
         reply: oneshot::Sender<GravelResult<Option<Bytes>>>,
     ) -> GravelResult<()> {
+        if self.point_only && ordinal != 0 {
+            return Err(GravelError::PointOnly);
+        }
         let hash = checked_hash(&key, self.shard, self.count)?;
         self.tx
             .send((self.shard, Request::Get(key, hash, ordinal, reply)))
@@ -65,6 +71,7 @@ impl ShardClient<'_> {
         F: for<'a> AsyncFnOnce(ShardReader<'a>) -> GravelResult<T> + Send + 'static,
     {
         let (reply, rx) = oneshot::channel();
+        let point_only = self.point_only;
         let (shard, count) = (self.shard, self.count);
         let run: LocalRead = Box::new(move |db| {
             Box::pin(async move {
@@ -72,6 +79,7 @@ impl ShardClient<'_> {
                     db: db.as_deref(),
                     shard,
                     count,
+                    point_only,
                 };
                 // A user callback can unwind. Drop its borrowed read view and
                 // report the failure without terminating unrelated shards.
@@ -94,7 +102,14 @@ impl ShardClient<'_> {
 }
 
 impl ShardReader<'_> {
+    pub async fn get_key(&self, key: &Bytes) -> GravelResult<Option<Bytes>> {
+        self.get(key, 0).await
+    }
+
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
+        if self.point_only && ordinal != 0 {
+            return Err(GravelError::PointOnly);
+        }
         let hash = checked_hash(key, self.shard, self.count)?;
         match self.db {
             Some(db) => db.get_hashed(key, hash, ordinal).await,
@@ -109,6 +124,9 @@ impl ShardReader<'_> {
         max: u64,
         limit: Option<usize>,
     ) -> GravelResult<Vec<(u64, Bytes)>> {
+        if self.point_only {
+            return Err(GravelError::PointOnly);
+        }
         checked_hash(key, self.shard, self.count)?;
         match self.db {
             Some(db) => db.scan(key, min, max, limit).await,

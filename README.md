@@ -4,6 +4,8 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 64-bit ordinal to a byte value. Use ordinal zero for a plain key-value
 lookup, or scan a range of ordinals within one key.
 
+For content-addressed caches see [plain puts and write-once workloads](#plain-puts-and-write-once-workloads)
+and [measurements with writes in flight](benches/immutable.md).
 For point reads and ordinal scans together, see [ordered raw mmap](#ordered-raw-mmap),
 [mapped fingerprints against LMDB](benches/fingerprints.md),
 the [automatic layout benchmark against v5 and LMDB](benches/compact.md)
@@ -105,6 +107,31 @@ cache.close().await?;
   to `IoBackend::IoUring` to require ring setup or `IoBackend::Positional`
   to force the portable path. Frames of 16 MiB or larger use positional
   reads. WALs, builds and metadata use Tokio file I/O.
+
+## Plain puts and write-once workloads
+
+Use `WriteBatch::put` and ordinal zero with default ordered runs. No
+write-once promise or separate file format is required. Use the complete
+dependency-sensitive identity as the key. Scope it by artifact type and
+format version. Repeated builds may safely put the same key again.
+
+- The v7 writer automatically drops ordinal, expiry and record-kind
+  fields for eligible [compact groups](#automatic-group-selection).
+  Overwrites, deletes and TTLs remain supported in the same database.
+- If every group starts at ordinal zero within a partition, Gravel can
+  keep just the hash portion of each wide Elias–Fano low value. It still
+  compares the full key and ordinal. A later ordinal inside a group is
+  valid even if the group's boundary has ordinal zero.
+- Once an active table reaches 256 rows it gets a blocked Bloom filter.
+  The filter stays with the sealed table. It costs roughly 1.33–2.67
+  bytes per distinct in-memory key/ordinal pair and grows geometrically
+  under the write lock. A negative check skips the B-tree. Tombstones
+  and expired entries still shadow disk values. These transient bytes
+  are outside `RunStats::index_bytes`.
+- For a disposable cache use `cache_limits` to bound runs per shard
+  without rewriting immutable values during promotion. This trades
+  additional probes and index space for less write amplification.
+  For retained data, tiered merging reduces the number of runs searched.
 
 ## Trimming a disposable cache
 
@@ -226,6 +253,13 @@ other code or process can modify or truncate those files until the last
 read and returned slice are gone, even after closing the database.
 Gravel creates new files and unlinks old ones during compaction.
 The directory lock only coordinates cooperating writers.
+
+On Unix Gravel applies `MADV_RANDOM` to data and fingerprint mappings
+on open. This limits speculative I/O on cold point reads. Scans share
+these mappings, so long cold scans may take more faults. A streaming
+merge uses a separate temporary mapping per nonempty data input with
+normal OS read-ahead. The two mappings share page-cache pages but use
+additional virtual address space and page tables during the merge.
 
 ```rust
 # use gravel::{Compression, DBOptions, ShardOptions, ShardedDB};

@@ -1,6 +1,7 @@
 # Read benchmarks
 
-See [mapped fingerprints, offsets and LMDB](fingerprints.md),
+See [plain puts, write-once read order and random advice](immutable.md),
+[mapped fingerprints, offsets and LMDB](fingerprints.md),
 [automatic groups against v5 RawRows and LMDB](compact.md),
 [RawRows and Hybrid point-read profiles](hybrid.md),
 [adaptive encodings and 8 vs 16 files](columns.md),

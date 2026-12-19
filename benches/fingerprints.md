@@ -1,5 +1,8 @@
 # Mapped bottommost fingerprints and LMDB
 
+> These measurements predate random-access advice and the smaller EF
+> directory. See the [updated cold and warm experiments](immutable.md).
+
 An ordered mmap database now uses the existing fingerprint file for the
 bottommost run of each shard. On warm 64-byte values the switch from
 offsets to mapped fingerprints raised point throughput from 0.47 to

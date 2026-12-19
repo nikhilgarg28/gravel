@@ -81,7 +81,7 @@ pub(super) fn frame_len(group: &Group) -> usize {
 }
 
 pub(super) fn checksum(row: &[u8], base: u32, lane: usize) -> [u8; 4] {
-    (crc32fast::hash(row) ^ base ^ lane as u32).to_le_bytes()
+    (crc::hash(row) ^ base ^ lane as u32).to_le_bytes()
 }
 
 fn bounds(data: &[u8], stride: usize, lane: usize) -> anyhow::Result<(usize, usize)> {
@@ -247,5 +247,15 @@ impl Probe<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn selected<'a>(map: &'a Bytes, group: &'a Group, lanes: u64) -> Probe<'a> {
+    Probe {
+        map,
+        group,
+        lanes,
+        columns: false,
     }
 }

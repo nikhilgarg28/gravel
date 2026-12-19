@@ -1,5 +1,8 @@
 # Warm reads against LMDB
 
+These historical measurements use the harness at [9c0b1d0](https://github.com/nikhilgarg28/gravel/commit/9c0b1d0a8046cdbb0537be04435eb7fe5e844ab34c4e3a51085cd928ff589d93).
+See [mapped reads and owner-local callbacks](mmap.md) for the newer comparison.
+
 The main win for large values came from bounding how much unrelated data
 Gravel decompresses. At 64 KiB per value, a 28-row group could contain
 1.75 MiB of payload. The new policy isolates each such row. For small

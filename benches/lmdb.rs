@@ -45,6 +45,7 @@ impl Lmdb {
 
 enum Engine<'a> {
     Gravel(&'a ShardedDB),
+    Unhinted(&'a ShardedDB),
     Direct(&'a Lmdb),
     Async(&'a Arc<Lmdb>),
 }
@@ -58,6 +59,7 @@ impl Engine<'_> {
                     Ok(db.get_many(points).await?)
                 }
             }
+            Self::Unhinted(db) => Ok(db.bench_unhinted(points).await?),
             Self::Direct(db) => db.read(points),
             Self::Async(db) => {
                 let keys = points.to_vec();
@@ -209,7 +211,11 @@ async fn run(size: usize, quick: bool) -> Result<()> {
         }
     }
     let lm_size = std::fs::metadata(path.join("data.mdb"))?.len();
+    let probes = std::env::args().any(|a| a == "--probes");
     for (case, width) in [("single", 1), ("batch", 64), ("repeat8", 64), ("miss", 64)] {
+        if probes && case != "batch" {
+            continue;
+        }
         let count = if quick {
             256
         } else {
@@ -232,12 +238,25 @@ async fn run(size: usize, quick: bool) -> Result<()> {
             points.push((key((id + if miss { n } else { 0 }) as u64), 0));
             checks.push((!miss).then_some(hashes[id]));
         }
-        let mut engines = [
-            ("gravel", Engine::Gravel(&db)),
-            ("lmdb_direct", Engine::Direct(&lm)),
-            ("lmdb_async", Engine::Async(&lm)),
-        ];
-        for trial in 1..=if quick { 1 } else { 3 } {
+        let mut engines = if probes {
+            vec![
+                ("gravel", Engine::Gravel(&db)),
+                ("unhinted", Engine::Unhinted(&db)),
+            ]
+        } else {
+            vec![
+                ("gravel", Engine::Gravel(&db)),
+                ("lmdb_direct", Engine::Direct(&lm)),
+                ("lmdb_async", Engine::Async(&lm)),
+            ]
+        };
+        for trial in 1..=if quick {
+            1
+        } else if probes {
+            12
+        } else {
+            3
+        } {
             for (name, engine) in &engines {
                 let (mut times, elapsed) = if concurrent {
                     for batch in points[..128].chunks_exact(width) {
@@ -268,7 +287,7 @@ async fn run(size: usize, quick: bool) -> Result<()> {
                 };
                 times.sort_unstable();
                 let rate = count as u128 * 1_000_000_000 / elapsed;
-                let (disk, heap) = if *name == "gravel" {
+                let (disk, heap) = if *name == "gravel" || *name == "unhinted" {
                     (files, groups)
                 } else {
                     (lm_size, 0)

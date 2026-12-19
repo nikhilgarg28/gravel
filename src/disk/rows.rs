@@ -206,6 +206,18 @@ impl Probe<'_> {
                 if info > 128 {
                     hint(start + 128);
                 }
+                // For plain KV Hybrid, predict the payload before reading
+                // the directory. Exact for one-byte linear steps, approximate
+                // for mixed lengths. Never use the prediction for decoding.
+                let n = usize::from(self.group.num_entries);
+                let prefix = 8 + 6 + 11 + 4 * n;
+                if info > prefix && info - prefix <= n * 255 {
+                    let predicted = start + prefix + lane * ((info - prefix) / n);
+                    hint(predicted);
+                    if predicted + 64 < start + info {
+                        hint(predicted + 64);
+                    }
+                }
             } else {
                 hint(start + 12 + lane * if info < VARIABLE { info } else { 4 });
             }

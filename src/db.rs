@@ -384,6 +384,50 @@ impl DB {
         Some(Ok(None))
     }
 
+    // Resolve a bounded window in two passes. Stage only the newest
+    // matching candidate. No read guard survives a data access or await.
+    // Re-run the ordinary path if a candidate layout is unsupported or
+    // the complete key rejects a tag collision.
+    pub(crate) fn try_ordered_window(
+        &self,
+        points: &[(Bytes, u64)],
+        hashes: &[u64],
+        out: &mut [Option<Bytes>],
+    ) -> GravelResult<bool> {
+        let Ok(view) = self.0.view.try_read() else {
+            return Ok(false);
+        };
+        let runs = view.runs.clone();
+        let mut pending = [None; crate::disk::batch::WIDTH];
+        for (i, ((key, ordinal), &hash)) in points.iter().zip(hashes).enumerate() {
+            if let Some(value) = view.memory(key, hash, *ordinal) {
+                out[i] = value.into_data();
+                continue;
+            }
+            for run in runs.candidates(hash) {
+                match run.row_probe(hash, *ordinal) {
+                    None => return Ok(false),
+                    Some(None) => continue,
+                    Some(Some(hit)) => {
+                        hit.prefetch();
+                        pending[i] = Some(hit);
+                        break;
+                    }
+                }
+            }
+        }
+        drop(view);
+        for (i, (key, ordinal)) in points.iter().enumerate() {
+            if let Some(hit) = pending[i] {
+                let Some(value) = hit.read(key, *ordinal)? else {
+                    return Ok(false);
+                };
+                out[i] = value.into_data();
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn get_hashed(
         &self,
         key: &Bytes,

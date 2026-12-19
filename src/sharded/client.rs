@@ -117,6 +117,34 @@ impl ShardReader<'_> {
         }
     }
 
+    /// Resolve independent points in input order, including duplicates.
+    /// Mapped ordered runs overlap row fetches within bounded windows.
+    /// As with repeated get calls, there is no batch snapshot guarantee.
+    pub async fn get_many(&self, points: &[(Bytes, u64)]) -> GravelResult<Vec<Option<Bytes>>> {
+        const WIDTH: usize = crate::disk::batch::WIDTH;
+        let mut out = Vec::with_capacity(points.len());
+        for window in points.chunks(WIDTH) {
+            let mut hashes = [0; WIDTH];
+            for ((key, ordinal), hash) in window.iter().zip(&mut hashes) {
+                if self.point_only && *ordinal != 0 {
+                    return Err(GravelError::PointOnly);
+                }
+                *hash = checked_hash(key, self.shard, self.count)?;
+            }
+            let start = out.len();
+            out.resize(start + window.len(), None);
+            if let Some(db) = self.db {
+                let values = &mut out[start..];
+                if !db.try_ordered_window(window, &hashes, values)? {
+                    for (((key, ordinal), hash), slot) in window.iter().zip(hashes).zip(values) {
+                        *slot = db.get_hashed(key, hash, *ordinal).await?;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn scan(
         &self,
         key: &Bytes,

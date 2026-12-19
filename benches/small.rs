@@ -174,6 +174,10 @@ async fn main() -> Result<()> {
     if flag("--writes") {
         return write_trials(size, quick).await;
     }
+    let ordered = flag("--rows");
+    let four = flag("--four");
+    anyhow::ensure!(!four || ordered);
+    anyhow::ensure!(!ordered || !(buckets || flag("--indexed") || flag("--tiny")));
     let mixed = flag("--mixed");
     let payload = |i: usize| value(i, if mixed { size - 8 + 8 * (i % 3) } else { size });
     let n = if quick {
@@ -193,6 +197,11 @@ async fn main() -> Result<()> {
     if buckets {
         opts.db = opts.db.point_only();
     }
+    if ordered {
+        opts.db.compaction = gravel::Compaction::Manual;
+        opts.db.blocks.compression = Compression::RawRows;
+        opts.db.index_residency = gravel::IndexResidency::Full;
+    }
     if flag("--indexed") {
         opts.db.blocks = gravel::BlockOptions::indexed_raw();
     }
@@ -208,11 +217,14 @@ async fn main() -> Result<()> {
     let handle = env.open_db(None)?;
     let db = open(opts.clone()).await?;
     let mut writes = 0;
-    for start in (0..n).step_by(8192) {
+    let mut flush = 0;
+    let run_count = if four { 4 } else { 1 };
+    let per_run = n / run_count;
+    for start in (0..n).step_by(8192.min(per_run)) {
         let mut b = WriteBatch::new();
         {
             let mut txn = env.begin_rw_txn()?;
-            for i in start..n.min(start + 8192) {
+            for i in start..n.min(start + 8192.min(per_run)) {
                 let k = key(i);
                 let v = payload(i);
                 txn.put(handle, &k, &v, WriteFlags::empty())?;
@@ -223,16 +235,17 @@ async fn main() -> Result<()> {
         let t = Instant::now();
         db.update(b).await?;
         writes += t.elapsed().as_nanos();
+        if (start + 8192.min(per_run)) % per_run == 0 {
+            let t = Instant::now();
+            db.flush().await?;
+            flush += t.elapsed().as_nanos();
+        }
     }
-    assert!(db.run_stats(0).await?.is_empty());
-    let t = Instant::now();
-    db.flush().await?;
-    let flush = t.elapsed().as_nanos();
     let runs = db.run_stats(0).await?;
-    assert_eq!(runs.len(), 1);
-    let file = runs[0].file_bytes;
-    let point_bytes = runs[0].point_bytes;
-    let index_bytes = runs[0].index_bytes;
+    assert_eq!(runs.len(), run_count);
+    let file: u64 = runs.iter().map(|r| r.file_bytes).sum();
+    let point_bytes: usize = runs.iter().map(|r| r.point_bytes).sum();
+    let index_bytes: usize = runs.iter().map(|r| r.index_bytes).sum();
     if buckets {
         assert_eq!(runs[0].index, gravel::ResidentIndex::Buckets);
         assert_eq!(index_bytes, runs[0].group_bytes);
@@ -258,6 +271,10 @@ async fn main() -> Result<()> {
     if flag("--local") {
         paths.truncate(2);
     }
+    if ordered {
+        paths.push(("lmdb_borrowed", queries));
+        paths.push(("owner_window", queries));
+    }
     if flag("--profile") {
         paths.truncate(1);
     }
@@ -272,6 +289,20 @@ async fn main() -> Result<()> {
             let mut inner = 0;
             for (batch, want) in keys.chunks_exact(width).zip(expected.chunks_exact(width)) {
                 let start = Instant::now();
+                if path == "lmdb_borrowed" {
+                    // The result slices cannot outlive this transaction.
+                    let txn = env.begin_ro_txn()?;
+                    let rows: Vec<_> = batch
+                        .iter()
+                        .map(|k| txn.get(handle, k))
+                        .collect::<Result<_, _>>()?;
+                    elapsed += start.elapsed().as_nanos();
+                    assert_eq!(rows.len(), want.len());
+                    for (v, w) in rows.iter().zip(want) {
+                        assert_eq!(xxh3_64(v), *w);
+                    }
+                    continue;
+                }
                 let values: Vec<Option<Bytes>> = match path {
                     "owner_inner" | "owner" => {
                         let points = batch.to_vec();
@@ -291,6 +322,19 @@ async fn main() -> Result<()> {
                         } else {
                             start.elapsed().as_nanos()
                         };
+                        rows
+                    }
+                    "owner_window" => {
+                        let points: Vec<_> = batch.iter().map(|k| (k.clone(), 0)).collect();
+                        let (ns, rows) = client
+                            .read_on_owner(async move |reader| {
+                                let t = Instant::now();
+                                let rows = reader.get_many(&points).await?;
+                                Ok((t.elapsed().as_nanos(), rows))
+                            })
+                            .await?;
+                        elapsed += ns;
+                        inner += ns;
                         rows
                     }
                     "gather" => {

@@ -10,6 +10,7 @@ async fn variable_groups_round_trip_and_repack_across_runs() {
     opts.blocks = BlockOptions {
         target_bytes: 200,
         zstd_level: -2,
+        ..Default::default()
     };
     opts.compaction = Compaction::Tiered {
         fan_in: 2,
@@ -66,6 +67,7 @@ async fn variable_groups_round_trip_and_repack_across_runs() {
     opts.blocks = BlockOptions {
         target_bytes: usize::MAX,
         zstd_level: 3,
+        ..Default::default()
     };
     let db = DB::open(opts.clone()).await.unwrap();
     let mut changes = WriteBatch::new();

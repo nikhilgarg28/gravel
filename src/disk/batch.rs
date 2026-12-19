@@ -64,7 +64,7 @@ type Rows = (Vec<(u32, Value)>, Option<Block>);
 impl Job {
     fn decode(&self, bytes: &[u8]) -> anyhow::Result<Rows> {
         // Each bit identifies one waiter, including duplicate keys.
-        decode(bytes, self.count, self.capacity, |k, o| {
+        self.frame.decode(bytes, self.count, self.capacity, |k, o| {
             let mut mask = 0u32;
             for (i, probe) in self.probes.iter().enumerate() {
                 if probe.ordinal == o && probe.key.as_ref() == k {
@@ -93,7 +93,9 @@ async fn dispatch(mut jobs: Vec<Job>) -> anyhow::Result<()> {
     #[cfg(feature = "bench-metrics")]
     crate::metrics::record(|m| m.reads += jobs.len() as u64);
 
-    if crate::IoBackend::current() == crate::IoBackend::Inline {
+    if jobs.iter().all(|job| job.frame.mapped.is_some())
+        || crate::IoBackend::current() == crate::IoBackend::Inline
+    {
         for job in jobs {
             let rows = job.frame.read(|bytes| job.decode(bytes))?;
             job.complete(rows);

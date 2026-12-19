@@ -1,0 +1,134 @@
+use bytes::Bytes;
+use gravel::{
+    Compression, DB, DBOptions, IndexResidency, ShardOptions, ShardedDB, Table, WriteBatch,
+};
+use tempfile::TempDir;
+
+fn random() -> Bytes {
+    let bytes: Vec<_> = (0..1024u64)
+        .flat_map(|i| xxhash_rust::xxh3::xxh3_64(&i.to_le_bytes()).to_le_bytes())
+        .collect();
+    bytes.into()
+}
+
+#[tokio::test]
+async fn mixed_codecs_share_mapped_rows_across_compaction_and_close() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = ShardOptions::new(DBOptions::new(dir.path().into(), 4, 1 << 20, 1), 1);
+    opts.shards = 1;
+    opts.db.blocks.compression = Compression::Adaptive;
+    opts.db.blocks.target_bytes = 4096;
+    let key = Bytes::from("data");
+    let noisy = random();
+    let repeated = Bytes::from(vec![9; 8192]);
+    let mut b = WriteBatch::new();
+    b.set(key.clone(), 0, noisy.clone(), None);
+    b.set(key.clone(), 1, repeated.clone(), None);
+    // SAFETY: private temporary directory. All modifications use Gravel.
+    let db = unsafe { ShardedDB::open_mmap(opts.clone()).await.unwrap() };
+    db.update(b).await.unwrap();
+    db.flush().await.unwrap();
+    let data = std::fs::read(dir.path().join("shard-00000/1.data.grvl")).unwrap();
+    assert_eq!(data[8], 0);
+    let next = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize + 8;
+    assert_eq!(data[next + 8], 1);
+    assert!(data.len() < 9000);
+    let pinned = db.get(&key, 0).await.unwrap().unwrap();
+    assert_eq!(pinned, noisy);
+    let rows = db.scan(&key, 0, 1, None).await.unwrap();
+    assert_eq!(rows[0].1.as_ptr(), pinned.as_ptr());
+    assert_eq!(rows[1].1, repeated);
+    let points: Vec<_> = (0..96).map(|i| (key.clone(), i % 3)).collect();
+    let values = db.get_many(&points).await.unwrap();
+    for vs in values.chunks_exact(3) {
+        assert_eq!(vs[0].as_ref().unwrap().as_ptr(), pinned.as_ptr());
+        assert_eq!(vs[1].as_ref(), Some(&repeated));
+        assert_eq!(vs[2], None);
+    }
+    let mut edit = WriteBatch::new();
+    edit.delete(key.clone(), 0);
+    db.update(edit).await.unwrap();
+    db.compact().await.unwrap();
+    assert_eq!(db.get(&key, 0).await.unwrap(), None);
+    db.close().await.unwrap();
+    opts.db.blocks.compression = Compression::Zstd;
+    let reopened = ShardedDB::open(opts).await.unwrap();
+    assert_eq!(reopened.get(&key, 1).await.unwrap(), Some(repeated.clone()));
+    reopened.close().await.unwrap();
+    assert_eq!(pinned, noisy);
+    assert_eq!(values[1], Some(repeated));
+}
+
+#[tokio::test]
+async fn old_and_new_runs_interoperate_and_empty_files_open() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = DBOptions::new(dir.path().into(), 4, 1 << 20, 1);
+    let k = Bytes::from("many");
+    for (i, policy) in [Compression::Zstd, Compression::Raw, Compression::Adaptive]
+        .into_iter()
+        .enumerate()
+    {
+        opts.blocks.compression = policy;
+        let db = DB::open(opts.clone()).await.unwrap();
+        let mut b = WriteBatch::new();
+        b.set(k.clone(), i as u64, Bytes::from(vec![i as u8; 500]), None);
+        db.update(b).await.unwrap();
+        db.flush().await.unwrap();
+    }
+    for policy in [
+        IndexResidency::Full,
+        IndexResidency::Bottommost,
+        IndexResidency::Paged { min_level: 0 },
+    ] {
+        opts.index_residency = policy;
+        // SAFETY: no external writes in this private directory.
+        let db = unsafe { DB::open_mmap(opts.clone()).await.unwrap() };
+        for i in 0..3 {
+            assert_eq!(db.get(&k, i).await.unwrap().unwrap(), vec![i as u8; 500]);
+        }
+        assert_eq!(db.scan(&k, 0, 10, None).await.unwrap().len(), 3);
+    }
+    let db = DB::open(opts.clone()).await.unwrap();
+    let mut b = WriteBatch::new();
+    for i in 0..3 {
+        b.delete(k.clone(), i);
+    }
+    db.update(b).await.unwrap();
+    db.compact().await.unwrap();
+    drop(db);
+    // SAFETY: no external writes in this private directory.
+    let db = unsafe { DB::open_mmap(opts).await.unwrap() };
+    assert!(db.scan(&k, 0, 10, None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn corrupt_raw_data_and_unknown_tags_return_errors() {
+    let dir = TempDir::new().unwrap();
+    let mut opts = DBOptions::new(dir.path().into(), 4, 1 << 20, 1);
+    opts.blocks.compression = Compression::Raw;
+    let k = Bytes::from("k");
+    let db = DB::open(opts.clone()).await.unwrap();
+    let mut b = WriteBatch::new();
+    b.set(k.clone(), 7, Bytes::from("value"), None);
+    db.update(b).await.unwrap();
+    db.flush().await.unwrap();
+    drop(db);
+    let file = dir.path().join("1.data.grvl");
+    let mut data = std::fs::read(&file).unwrap();
+    for bad_tag in [false, true] {
+        if bad_tag {
+            data[8] = 55;
+            let crc = crc32fast::hash(&data[8..]);
+            data[4..8].copy_from_slice(&crc.to_le_bytes());
+        } else {
+            *data.last_mut().unwrap() ^= 1;
+        }
+        std::fs::write(&file, &data).unwrap();
+        // SAFETY: all writes happen before opening. Drop before the next edit.
+        let db = unsafe { DB::open_mmap(opts.clone()).await.unwrap() };
+        assert!(db.get(&k, 7).await.is_err());
+        drop(db);
+        let db = DB::open(opts.clone()).await.unwrap();
+        assert!(db.get(&k, 7).await.is_err());
+    }
+}

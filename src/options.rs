@@ -46,6 +46,17 @@ pub struct CacheLimits {
     pub max_bytes: u64,
 }
 
+/// Encoding for newly published blocks. The default keeps writing v2 runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Compression {
+    #[default]
+    Zstd,
+    /// Keep Zstandard only when it saves at least one eighth of the row bytes.
+    Adaptive,
+    /// No compression. Each block still has a length and CRC.
+    Raw,
+}
+
 /// Write policy for new immutable runs, including compaction outputs.
 /// Changing this on reopen does not rewrite existing files.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +66,7 @@ pub struct BlockOptions {
     pub target_bytes: usize,
     /// Zstandard compression level. Negative levels trade ratio for speed.
     pub zstd_level: i32,
+    pub compression: Compression,
 }
 
 impl Default for BlockOptions {
@@ -62,6 +74,7 @@ impl Default for BlockOptions {
         Self {
             target_bytes: 16 << 10,
             zstd_level: 1,
+            compression: Compression::Zstd,
         }
     }
 }
@@ -74,6 +87,7 @@ pub struct DBOptions {
     pub cache_limits: Option<CacheLimits>,
     pub compaction: Compaction,
     pub blocks: BlockOptions,
+    pub(crate) mmap: bool,
     pub index_residency: IndexResidency,
     pub data_dir: PathBuf,
     /// Active and sealed memtables combined. Must be at least two.
@@ -97,7 +111,8 @@ impl DBOptions {
             link_runs: true,
             cache_limits: None,
             compaction: Compaction::default(),
-            blocks: BlockOptions::default(),
+            blocks: Default::default(),
+            mmap: false,
             index_residency: IndexResidency::default(),
             data_dir,
             max_memtables,

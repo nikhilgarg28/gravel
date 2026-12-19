@@ -8,7 +8,7 @@ Immutable tables group records by key hash, key and ordinal. A compact
 Elias–Fano index locates groups. By default Gravel keeps four-byte
 group offsets for one bottommost run per shard. All other runs can
 reject candidates before reading and decompressing the data block
-using 28 fingerprints per 64-byte group. With fingerprints, scans check the
+using up to 28 fingerprints per 64-byte group. With fingerprints, scans check the
 high byte first, then the full fingerprints for ranges of up to 16
 ordinals. Comparisons use SSE2 on x86-64 and a scalar loop elsewhere.
 
@@ -54,8 +54,12 @@ cache.close().await?;
   space. Cross-thread I/O wakeups return through the owner’s Tokio driver
   before entering Clockworker. The positional backend uses up to four blocking helpers per owner.
 - **Batching.** `get_many` sends one message per participating worker.
-  It preserves order, duplicates and misses. Reads within a message run
-  sequentially and can observe different versions. A `WriteBatch` must
+  Each owner handles windows of up to 32 points, combining probes for
+  the same data block in each round into a single read and decode. A
+  window uses up to two positional helper jobs or eight concurrent ring
+  reads. Independent messages can still read the same block. Results
+  preserve order, duplicates and misses but can reflect different
+  versions. A `WriteBatch` must
   target one logical shard. Check `shard_for` to partition independent
   writes. Cross-shard batches fail before any write. Scan endpoints are
   inclusive and limits apply after deletion and expiry checks.
@@ -80,12 +84,31 @@ cache.close().await?;
   from fewer shards. Closing publishes even a small active table, so reuse
   the handle. Share it with `Arc`, stop new work and call `close()` on
   the owned handle to drain requests, report errors and join the workers.
+- **Resident workloads.** Set `options.io = IoBackend::Inline` to run
+  positional reads and decoding directly on each owner. This saves a
+  thread handoff on warm reads. A page fault or slow read can stall
+  unrelated shards on the worker. `Auto` never chooses this mode.
 - **Linux.** Build with `--features io-uring` to let `IoBackend::Auto`
   select io_uring for compressed block reads when permitted. Inspect
   `io_backends()` to see the actual choice per worker. Set `options.io`
   to `IoBackend::IoUring` to require ring setup or `IoBackend::Positional`
   to force the portable path. Frames of 16 MiB or larger use positional
   reads. WALs, builds and metadata use Tokio file I/O.
+
+## Blocks and compression
+
+For new runs and compaction outputs, `DBOptions::blocks` defaults to
+`BlockOptions { target_bytes: 16 << 10, zstd_level: 1 }`. Each group
+holds up to 28 rows and at most the target number of encoded bytes before
+compression, including keys and row metadata. One larger row occupies a
+group by itself. Each builder reuses its Zstandard context and buffers.
+Smaller targets reduce decoding per random hit and create more groups,
+increasing index memory. Negative Zstandard levels favor encoding speed.
+
+Set `target_bytes` to `usize::MAX` and `zstd_level` to 3 to restore the
+original write policy. Existing v2 runs remain readable with either
+policy. Reopening leaves them unchanged until compaction rewrites them.
+See the [LMDB comparison](benches/lmdb.md) for measurements.
 
 ## Read path and maintenance
 
@@ -201,8 +224,9 @@ plus the partition directory and one encoded Elias–Fano partition.
 Inspect `db.run_stats().await` or `sharded.run_stats(shard).await?` for
 the oldest-to-newest level sequence, file and row sizes, actual residency
 and group heap capacity. The group capacity in bytes excludes filters,
-Elias–Fano directories, page cache and decoded values. A legacy run with
-a short interior group falls back to full residency in offsets mode.
+Elias–Fano directories, page cache and decoded values. With offsets,
+a partition with any short interior group also keeps one byte per group
+for row counts. Dense partitions need just the final count.
 
 See [bottommost versus all offsets](benches/residency.md),
 [the tier benchmark](benches/tiers.md) and

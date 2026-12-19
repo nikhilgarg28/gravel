@@ -128,13 +128,15 @@ impl Memtable {
             filter: Vec::new(),
         }
     }
-    pub fn apply(&mut self, entries: &[Entry]) {
-        if self.parts.is_empty() && !entries.is_empty() {
+    pub fn apply(&mut self, entries: impl IntoIterator<Item = Entry>) {
+        let mut entries = entries.into_iter().peekable();
+        if self.parts.is_empty() && entries.peek().is_some() {
             self.parts
                 .resize_with(self.num_partitions as usize, HashTable::new);
         }
         for (key, o, value) in entries {
-            self.insert(key, utils::hash(key), *o, value);
+            let hash = utils::hash(&key);
+            self.insert(key, hash, o, value);
         }
         // Size by distinct keys. A replacement or another ordinal cannot
         // change filter membership. Include tombstones and expired values.
@@ -146,15 +148,15 @@ impl Memtable {
             }
         }
     }
-    fn insert(&mut self, key: &Bytes, hash: u64, o: u64, value: &Value) {
+    fn insert(&mut self, key: Bytes, hash: u64, o: u64, value: Value) {
         let part = utils::partition_from_hash(hash, self.num_partitions) as usize;
-        match self.parts[part].entry(hash, |r| r.key == *key, |r| r.hash) {
-            Slot::Occupied(mut entry) => entry.get_mut().values.put(o, value.clone()),
+        match self.parts[part].entry(hash, |r| r.key == key, |r| r.hash) {
+            Slot::Occupied(mut entry) => entry.get_mut().values.put(o, value),
             Slot::Vacant(entry) => {
                 entry.insert(Record {
                     hash,
-                    key: key.clone(),
-                    values: Values::One((o, value.clone())),
+                    key,
+                    values: Values::One((o, value)),
                 });
                 self.keys += 1;
                 if USE_FILTER && !self.filter.is_empty() {
@@ -509,12 +511,105 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     #[test]
+    fn equal_hashes_keep_distinct_keys_and_flush_order() {
+        let mut table = Memtable::new(TableId::new(), 3);
+        let hash = 7;
+        // Empty apply and an empty partition must be valid during compaction.
+        table.apply([]);
+        assert_eq!(table.sorted(0).count(), 0);
+        table.apply([(Bytes::from("init"), 0, Value::Tombstone)]);
+        for (key, ord) in [("z", 2), ("a", u64::MAX), ("a", 0), ("z", 2), ("z", 1)] {
+            table.insert(
+                Bytes::from(key),
+                hash,
+                ord,
+                Value::Data {
+                    bytes: key.into(),
+                    expiry: None,
+                },
+            );
+        }
+        assert_eq!(table.key_count(), 3);
+        assert_eq!(
+            table
+                .lookup(&"a".into(), hash, u64::MAX)
+                .unwrap()
+                .data()
+                .unwrap(),
+            "a"
+        );
+        assert_eq!(
+            table.lookup(&"z".into(), hash, 2).unwrap().data().unwrap(),
+            "z"
+        );
+        assert!(table.lookup(&"absent".into(), hash, 2).is_none());
+        let rows: Vec<_> = table
+            .sorted(utils::partition_from_hash(hash, 3))
+            .filter(|r| r.0 == hash)
+            .map(|(_, k, o, _)| (k.as_ref(), o))
+            .collect();
+        assert_eq!(
+            rows,
+            [(b"a".as_slice(), 0), (b"a", u64::MAX), (b"z", 1), (b"z", 2)]
+        );
+    }
+
+    #[test]
+    fn ordinal_lists_match_ordered_reference_through_promotion() {
+        let mut table = Memtable::new(TableId::new(), 11);
+        let key = Bytes::from("one key");
+        let h = utils::hash(&key);
+        let mut reference = BTreeMap::new();
+        for o in (1..=512u64).chain([u64::MAX, 0, 200, 32, u64::MAX, 1]) {
+            let bytes = Bytes::copy_from_slice(&(reference.len() as u64).to_le_bytes());
+            reference.insert(o, bytes.clone());
+            table.apply([(
+                key.clone(),
+                o,
+                Value::Data {
+                    bytes,
+                    expiry: None,
+                },
+            )]);
+            let expected = reference.get(&o).unwrap();
+            assert_eq!(
+                table.lookup(&key, h, o).unwrap().data().as_ref(),
+                Some(expected)
+            );
+            if o == 512 {
+                assert!(matches!(table.find(&key, h, true), Some(Values::List(_))));
+            }
+        }
+        assert!(matches!(table.find(&key, h, true), Some(Values::Tree(_))));
+        assert_eq!(table.key_count(), 1);
+        for (lo, hi, limit) in [
+            (0, u64::MAX, 1000),
+            (127, 300, 20),
+            (u64::MAX, u64::MAX, 1),
+            (7, 10, 0),
+        ] {
+            let rows = table.range(&key, h, lo, hi, Some(limit));
+            let got: Vec<_> = rows
+                .into_iter()
+                .map(|(o, v)| (o, v.into_data().unwrap()))
+                .collect();
+            let expected: Vec<_> = reference
+                .range(lo..=hi)
+                .take(limit)
+                .map(|(&o, v)| (o, v.clone()))
+                .collect();
+            assert_eq!(got, expected);
+        }
+        assert!(table.range(&key, h, 20, 19, None).is_empty());
+    }
+
+    #[test]
     fn growing_memtable_filter_preserves_all_versions_and_ordinals() {
         let mut table = Memtable::new(TableId::new(), 7);
         let key = |n: u64| Bytes::copy_from_slice(&n.to_le_bytes());
         for i in 0..5000u64 {
             let k = key(i);
-            table.apply(&[(
+            table.apply([(
                 k.clone(),
                 i,
                 Value::Data {
@@ -524,14 +619,15 @@ mod tests {
             )]);
         }
         let words = table.filter.len();
+        assert_eq!(words > 0, USE_FILTER);
         for i in 0..5000u64 {
             let k = key(i);
             let h = utils::hash(&k);
             assert_eq!(table.lookup(&k, h, i).unwrap().data(), Some(k.clone()));
             assert_eq!(table.range(&k, h, i, u64::MAX, None).len(), 1);
-            table.apply(&[(k.clone(), i, Value::Tombstone)]);
+            table.apply([(k.clone(), i, Value::Tombstone)]);
             assert!(matches!(table.lookup(&k, h, i), Some(Value::Tombstone)));
-            table.apply(&[(
+            table.apply([(
                 k.clone(),
                 i,
                 Value::Data {

@@ -127,6 +127,10 @@ pub struct WriteBatch {
 }
 
 impl WriteBatch {
+    pub(crate) fn into_entries(self) -> Vec<(Bytes, u64, Value)> {
+        self.entries
+    }
+
     pub fn entries(&self) -> &[(Bytes, u64, Value)] {
         &self.entries
     }

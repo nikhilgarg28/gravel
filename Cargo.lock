@@ -224,6 +224,7 @@ dependencies = [
  "crc32fast",
  "flatbuffers",
  "futures",
+ "libc",
  "lmdb",
  "memmap2",
  "tempfile",

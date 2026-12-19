@@ -117,7 +117,8 @@ async fn cold_batch_recovers_logs_and_runs_in_input_order() -> anyhow::Result<()
         .await?;
     db.shutdown().await?;
     opts.workers = 1;
-    let db = ShardedDB::open(opts.clone()).await?;
+    // SAFETY: private directory, immutable published files.
+    let db = unsafe { ShardedDB::open_mmap(opts.clone()).await? };
     let points: Vec<_> = keys
         .iter()
         .rev()
@@ -126,6 +127,13 @@ async fn cold_batch_recovers_logs_and_runs_in_input_order() -> anyhow::Result<()
         .map(|k| (k.clone(), 0))
         .collect();
     let values = db.get_many(&points).await?;
+    // The first call recovers cold slots. The second stages rows across
+    // shards, interleaved with WAL hits, duplicates and definitive misses.
+    let mut warm = points.clone();
+    warm.insert(7, (keys[1].clone(), 1));
+    let mut expected = values.clone();
+    expected.insert(7, None);
+    assert_eq!(db.get_many(&warm).await?, expected);
     for ((k, _), value) in points.iter().zip(values) {
         assert_eq!(
             value,

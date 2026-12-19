@@ -549,6 +549,7 @@ async fn serve(
     let permits = Arc::new(Semaphore::new(options.queue_depth));
     // Bound simultaneous WAL replays even with many wide batches in flight.
     let recovery = Rc::new(Semaphore::new(4));
+    let mapped = options.db.mmap && !options.db.point_only;
     let config = Rc::new(options.db);
     let mut shards = Vec::new();
     for shard in (id..options.shards).step_by(options.workers) {
@@ -630,7 +631,7 @@ async fn serve(
                     async move {
                         let _permit = permit;
                         if let Request::Many(points, tx) = op {
-                            let _ = tx.send(read_many(&shards, points).await);
+                            let _ = tx.send(read_many(&shards, points, mapped).await);
                         } else {
                             shards[slot].run(op).await;
                         }
@@ -642,11 +643,32 @@ async fn serve(
         .await
 }
 
-async fn read_many(shards: &[Slot], work: Vec<Point>) -> GravelResult<Matches> {
+async fn read_many(shards: &[Slot], work: Vec<Point>, mapped: bool) -> GravelResult<Matches> {
     let mut out = Vec::with_capacity(work.len());
     // Keep the fast path allocation-free for resident lookups. Bound
     // outstanding disk probes independently of the caller's batch width.
     for window in work.chunks(crate::disk::batch::WIDTH) {
+        if mapped && window.len() > 1 {
+            let start = out.len();
+            let points = window.iter().map(|p| {
+                (
+                    shards[p.slot].db.get().map(Rc::as_ref),
+                    &p.key,
+                    p.hash,
+                    p.ordinal,
+                    p.index,
+                )
+            });
+            if DB::try_scatter(points, &mut out)? {
+                if out.len() % 64 == 0 {
+                    clockworker::yield_maybe().await;
+                }
+                continue;
+            }
+            // An unopened shard, unsupported layout or tag collision
+            // needs the ordinary path. Discard any partial window first.
+            out.truncate(start);
+        }
         let mut misses = Vec::new();
         for p in window {
             let slot = &shards[p.slot];

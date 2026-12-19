@@ -434,6 +434,54 @@ impl DB {
         Some(Ok(None))
     }
 
+    // Like try_ordered_window, but scatter reads can touch a different
+    // view per point. Pin just the run sets across the two passes. There
+    // are no locks held during mapped row verification.
+    pub(crate) fn try_scatter<'a>(
+        points: impl ExactSizeIterator<Item = (Option<&'a DB>, &'a Bytes, u64, u64, usize)>,
+        out: &mut Vec<(usize, Option<Bytes>)>,
+    ) -> GravelResult<bool> {
+        const WIDTH: usize = crate::disk::batch::WIDTH;
+        assert!(points.len() <= WIDTH);
+        let mut pins = [const { None }; WIDTH];
+        let mut pending = [None; WIDTH];
+        for ((db, key, hash, ordinal, index), (pin, slot)) in
+            points.zip(pins.iter_mut().zip(pending.iter_mut()))
+        {
+            let Some(db) = db else { return Ok(false) };
+            let Ok(view) = db.0.view.try_read() else {
+                return Ok(false);
+            };
+            if let Some(value) = view.memory(key, hash, ordinal) {
+                out.push((index, value.into_data()));
+                continue;
+            }
+            let runs = pin.insert(view.runs.clone());
+            drop(view);
+            for run in runs.candidates(hash) {
+                match run.row_probe(hash, ordinal) {
+                    None => return Ok(false),
+                    Some(None) => continue,
+                    Some(Some(hit)) => {
+                        hit.prefetch();
+                        *slot = Some((db, key, ordinal, index, run, hit));
+                        break;
+                    }
+                }
+            }
+            if slot.is_none() {
+                out.push((index, None));
+            }
+        }
+        for (db, key, ordinal, index, run, hit) in pending.into_iter().flatten() {
+            let Some(value) = hit.read(key, ordinal)? else {
+                return Ok(false);
+            };
+            out.push((index, db.materialize(run, value)));
+        }
+        Ok(true)
+    }
+
     // Resolve a bounded window in two passes. Stage only the newest
     // matching candidate. No read guard survives a data access or await.
     // Re-run the ordinary path if a candidate layout is unsupported or

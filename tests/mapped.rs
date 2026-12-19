@@ -183,3 +183,49 @@ async fn mapped_fifo_slices_outlive_retirement_and_role_changes() {
     db.close().await.unwrap();
     assert_eq!(handles[0], vec![0; 100]);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn point_mappings_use_random_advice_and_scans_survive_merge() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let opts = DBOptions::new(dir.path().into(), 4, 64 << 20, 4);
+    // SAFETY: this test exclusively owns the immutable files.
+    let db = unsafe { DB::open_mmap(opts).await? };
+    let list = Bytes::from("list");
+    for run in 0..2 {
+        let mut b = WriteBatch::new();
+        for i in 0..4096u64 {
+            let o = i * 2 + run;
+            b.set(
+                list.clone(),
+                o,
+                Bytes::copy_from_slice(&o.to_le_bytes()),
+                None,
+            );
+        }
+        db.update(b).await?;
+        db.flush().await?;
+    }
+    let before = db.scan(&list, 0, u64::MAX, None).await?;
+    assert_eq!(before.len(), 8192);
+    db.compact().await?;
+    assert_eq!(before, db.scan(&list, 0, u64::MAX, None).await?);
+    // Some containers restrict procfs, in which case the scan above still runs.
+    if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+        let run = db.run_stats().await[0];
+        for kind in ["data", "index"] {
+            let file = dir
+                .path()
+                .join(format!("{}.{kind}.grvl", run.id))
+                .canonicalize()?;
+            let mut lines = smaps.lines();
+            assert!(lines.any(|l| l.ends_with(file.to_str().unwrap())));
+            let flags = lines.find(|l| l.starts_with("VmFlags:")).unwrap();
+            assert!(
+                flags.split_whitespace().any(|flag| flag == "rr"),
+                "{file:?} {flags}"
+            );
+        }
+    }
+    Ok(())
+}

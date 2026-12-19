@@ -104,7 +104,7 @@ impl Index {
             IndexResidency::Bottommost if bottom && mmap && matches!(version, 5..=7) => {
                 // SAFETY: open_mmap requires that published run files remain
                 // immutable for the lifetime of all reader snapshots.
-                let file = unsafe { memmap2::Mmap::map(&*file)? };
+                let file = unsafe { random_map(&file)? };
                 Self::Mapped(Mapped {
                     file,
                     parts: Vec::with_capacity(footers.len()),

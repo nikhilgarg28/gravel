@@ -48,7 +48,7 @@ pub(super) fn enqueue(
             } else {
                 jobs.push(Job {
                     id,
-                    frame: Frame::new(table, group),
+                    frame: Frame::new(table, group, table.mapped.as_ref()),
                     count: group.count() as usize,
                     capacity,
                     probes: vec![probe],

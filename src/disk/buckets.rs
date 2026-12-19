@@ -229,7 +229,7 @@ pub(super) async fn write_partition(
     index_offset: &mut u32,
     part: u64,
     memtable: &Memtable,
-    inputs: &[Arc<DiskTable>],
+    inputs: &[merge::Source],
     bottom: bool,
 ) -> anyhow::Result<Written> {
     let mut stream = merge::Rows::start(part, memtable, inputs, bottom).await?;

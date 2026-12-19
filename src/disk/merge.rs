@@ -5,9 +5,35 @@ use super::*;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
+// Give a streaming merge its own normal read-ahead policy without
+// changing the mapping used by concurrent point reads. The mappings
+// share the same page cache. Reuse one view per input across partitions.
+pub(super) struct Source {
+    pub(super) table: Arc<DiskTable>,
+    mapping: Option<Bytes>,
+}
+
+impl Source {
+    pub(super) fn new(table: Arc<DiskTable>) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let mapping = if table.mapped.is_some() {
+            // SAFETY: same immutable file and descriptor as the live mapping.
+            Some(Bytes::from_owner(unsafe {
+                memmap2::Mmap::map(&*table.data_file)?
+            }))
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let mapping = table.mapped.clone();
+        Ok(Self { table, mapping })
+    }
+}
+
 type Key = (u64, Bytes, u64);
 struct Input<'a> {
     table: &'a DiskTable,
+    mapping: Option<&'a Bytes>,
     group: usize,
     scratch: Scratch,
     rows: VecDeque<(Key, Value)>,
@@ -20,15 +46,16 @@ struct Merge<'a> {
 }
 
 impl<'a> Merge<'a> {
-    pub async fn start(tables: &'a [Arc<DiskTable>], partition: usize) -> anyhow::Result<Self> {
+    pub async fn start(tables: &'a [Source], partition: usize) -> anyhow::Result<Self> {
         let mut merge = Self {
             partition,
             inputs: Vec::with_capacity(tables.len()),
             heads: BinaryHeap::new(),
         };
-        for (i, table) in tables.iter().enumerate() {
+        for (i, source) in tables.iter().enumerate() {
             merge.inputs.push(Input {
-                table,
+                table: &source.table,
+                mapping: source.mapping.as_ref(),
                 group: 0,
                 scratch: Scratch::default(),
                 rows: VecDeque::new(),
@@ -46,7 +73,7 @@ impl<'a> Merge<'a> {
                     return Ok(());
                 };
                 for lane in 0..group.count() as usize {
-                    let map = src.table.mapped.as_ref().context("missing bucket data")?;
+                    let map = src.mapping.context("missing bucket data")?;
                     let (key, value) = buckets::row(map, group, lane)?;
                     src.rows
                         .push_back(((utils::hash(key), map.slice_ref(key), 0), value));
@@ -65,7 +92,7 @@ impl<'a> Merge<'a> {
                 .await?;
             let (rows, _) = src
                 .table
-                .read_selected(&group, 0, |key, ord| {
+                .read_selected(&group, src.mapping, 0, |key, ord| {
                     Some((utils::hash(key), Bytes::copy_from_slice(key), ord))
                 })
                 .await?;
@@ -105,7 +132,7 @@ impl<'a> Rows<'a> {
     pub async fn start(
         partition: u64,
         memtable: &'a Memtable,
-        inputs: &'a [Arc<DiskTable>],
+        inputs: &'a [Source],
         bottom: bool,
     ) -> anyhow::Result<Self> {
         let start = (partition, 0, Bytes::new(), 0);

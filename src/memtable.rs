@@ -1,4 +1,5 @@
 use crate::error::GravelResult;
+use crate::links::{bits, bucket};
 use crate::table::{ROTable, TableId, Value, WriteBatch};
 use crate::utils;
 use anyhow::{Result, ensure};
@@ -17,7 +18,8 @@ type Rows = BTreeMap<(u64, u64, Bytes, u64), Value>;
 pub struct Memtable {
     pub id: TableId,
     pub num_partitions: u64,
-    pub data: Rows,
+    data: Rows,
+    filter: Vec<u64>,
 }
 
 impl Memtable {
@@ -26,6 +28,7 @@ impl Memtable {
             id,
             num_partitions,
             data: BTreeMap::new(),
+            filter: Vec::new(),
         }
     }
 
@@ -33,9 +36,34 @@ impl Memtable {
         for (key, ordinal, value) in entries {
             let hash = utils::hash(key);
             let partition = utils::partition_from_hash(hash, self.num_partitions);
+            if !self.filter.is_empty() {
+                let i = bucket(hash, self.filter.len());
+                self.filter[i] |= bits(hash);
+            }
             self.data
                 .insert((partition, hash, key.clone(), *ordinal), value.clone());
         }
+        // Most lookups in an append-heavy cache target older immutable
+        // runs. Rule out the entire memtable with one word before walking
+        // the B-tree. Include deletes and expired entries: they shadow data.
+        // Size by actual rows after the batch, never by the configured cap.
+        let n = self.data.len();
+        if n >= 256 && n > self.filter.len() * 6 {
+            let words = n.div_ceil(6).next_power_of_two();
+            self.filter = vec![0; words];
+            for &(_, h, _, _) in self.data.keys() {
+                self.filter[bucket(h, words)] |= bits(h);
+            }
+        }
+    }
+
+    #[inline]
+    fn may_contain(&self, hash: u64) -> bool {
+        if self.filter.is_empty() {
+            return !self.data.is_empty();
+        }
+        let mask = bits(hash);
+        self.filter[bucket(hash, self.filter.len())] & mask == mask
     }
 
     pub fn inner(&self) -> &Rows {
@@ -45,7 +73,7 @@ impl Memtable {
 impl Memtable {
     #[inline]
     pub(crate) fn lookup(&self, key: &Bytes, hash: u64, ordinal: u64) -> Option<Value> {
-        if self.data.is_empty() {
+        if !self.may_contain(hash) {
             return None;
         }
         let partition = utils::partition_from_hash(hash, self.num_partitions);
@@ -62,7 +90,7 @@ impl Memtable {
         max: u64,
         limit: Option<usize>,
     ) -> Vec<(u64, Value)> {
-        if self.data.is_empty() || min > max || limit == Some(0) {
+        if !self.may_contain(hash) || min > max || limit == Some(0) {
             return Vec::new();
         }
         let partition = utils::partition_from_hash(hash, self.num_partitions);
@@ -336,6 +364,42 @@ mod tests {
     use std::num::NonZeroU32;
     use tempfile::TempDir;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn growing_memtable_filter_preserves_all_versions_and_ordinals() {
+        let mut table = Memtable::new(TableId::new(), 7);
+        let key = |n: u64| Bytes::copy_from_slice(&n.to_le_bytes());
+        for i in 0..5000u64 {
+            let k = key(i);
+            table.apply(&[(
+                k.clone(),
+                i,
+                Value::Data {
+                    bytes: k,
+                    expiry: None,
+                },
+            )]);
+        }
+        let words = table.filter.len();
+        for i in 0..5000u64 {
+            let k = key(i);
+            let h = utils::hash(&k);
+            assert_eq!(table.lookup(&k, h, i).unwrap().data(), Some(k.clone()));
+            assert_eq!(table.range(&k, h, i, u64::MAX, None).len(), 1);
+            table.apply(&[(k.clone(), i, Value::Tombstone)]);
+            assert!(matches!(table.lookup(&k, h, i), Some(Value::Tombstone)));
+            table.apply(&[(
+                k.clone(),
+                i,
+                Value::Data {
+                    bytes: k.clone(),
+                    expiry: NonZeroU32::new(1),
+                },
+            )]);
+            assert!(table.lookup(&k, h, i).unwrap().is_expired());
+        }
+        assert_eq!(table.filter.len(), words);
+    }
 
     #[tokio::test]
     async fn test_wal_basic_operations() {

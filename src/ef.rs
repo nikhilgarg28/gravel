@@ -32,13 +32,41 @@ pub struct EliasFanoU128 {
     l: u32,
     low_mask: u128,
     max_hi: u64,
-    lows: PackedBitmap,
+    lows: Lows,
     highs: BitVecSelect0,
+}
+
+// The file always contains packed u128 signatures. When all group-start
+// ordinals in a partition are zero, a single aligned word per group
+// suffices for the low part. The high directory and query stay unchanged.
+#[derive(Debug, Clone)]
+enum Lows {
+    Packed(PackedBitmap),
+    ZeroOrdinals(Box<[u64]>),
+}
+
+impl Lows {
+    fn for_reads(packed: PackedBitmap) -> Self {
+        if packed.l > 64 && (0..packed.n).all(|i| packed.get(i) as u64 == 0) {
+            let words = (0..packed.n)
+                .map(|i| (packed.get(i) >> 64) as u64)
+                .collect();
+            Self::ZeroOrdinals(words)
+        } else {
+            Self::Packed(packed)
+        }
+    }
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Packed(p) => p.data.capacity() * size_of::<u64>(),
+            Self::ZeroOrdinals(words) => size_of_val(&**words),
+        }
+    }
 }
 
 impl EliasFanoU128 {
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.lows.data.capacity() * size_of::<u64>()
+        self.lows.heap_bytes()
             + self.highs.words.capacity() * size_of::<u64>()
             + self.highs.prefix_ones.capacity() * size_of::<u32>()
             + self.highs.blocks.capacity() * size_of::<Select0Block>()
@@ -53,7 +81,7 @@ impl EliasFanoU128 {
                 l: 0,
                 low_mask: 0,
                 max_hi: 0,
-                lows: PackedBitmap::new(0, 0),
+                lows: Lows::Packed(PackedBitmap::new(0, 0)),
                 highs: BitVecSelect0::new(1),
             };
         }
@@ -95,7 +123,7 @@ impl EliasFanoU128 {
             l,
             low_mask,
             max_hi,
-            lows,
+            lows: Lows::Packed(lows),
             highs,
         }
     }
@@ -136,7 +164,16 @@ impl EliasFanoU128 {
         bytes_written += self.highs.write(writer).await?;
 
         // Write PackedLows
-        bytes_written += self.lows.write(writer).await?;
+        bytes_written += match &self.lows {
+            Lows::Packed(lows) => lows.write(writer).await?,
+            Lows::ZeroOrdinals(words) => {
+                let mut packed = PackedBitmap::new(self.l, self.n);
+                for (i, &word) in words.iter().enumerate() {
+                    packed.set(i, u128::from(word) << 64);
+                }
+                packed.write(writer).await?
+            }
+        };
 
         writer.flush().await?;
         Ok(bytes_written)
@@ -175,7 +212,7 @@ impl EliasFanoU128 {
             l,
             low_mask,
             max_hi,
-            lows,
+            lows: Lows::Packed(lows),
             highs,
         })
     }
@@ -203,6 +240,15 @@ impl EliasFanoU128 {
 
         // Read PackedLows
         let lows = PackedBitmap::read_sync(reader).context("error reading lows")?;
+        anyhow::ensure!(
+            l < 128
+                && lows.l == l
+                && lows.n == n
+                && n.checked_mul(l as usize)
+                    .is_some_and(|bits| bits.div_ceil(64) == lows.data.len()),
+            "invalid packed lows"
+        );
+        let lows = Lows::for_reads(lows);
 
         Ok(Self {
             n,
@@ -290,7 +336,10 @@ impl EliasFanoU128 {
 
     #[inline]
     fn low_at(&self, idx: usize) -> u128 {
-        self.lows.get(idx)
+        match &self.lows {
+            Lows::Packed(packed) => packed.get(idx),
+            Lows::ZeroOrdinals(words) => u128::from(words[idx]) << 64,
+        }
     }
 
     fn upper_bound_low_offset(&self, b0: usize, b1: usize, lo: u128) -> usize {
@@ -466,6 +515,12 @@ impl PackedBitmap {
         std::io::Read::read_exact(reader, &mut buf)?;
         let data_len = u64::from_le_bytes(buf) as usize;
 
+        if data_len > (reader.get_ref().len() - reader.position() as usize) / 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated packed lows",
+            ));
+        }
         let mut data = Vec::with_capacity(data_len);
         for _ in 0..data_len {
             std::io::Read::read_exact(reader, &mut buf)?;
@@ -1017,6 +1072,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn zero_ordinal_boundaries_keep_exact_order_and_wire_format() -> anyhow::Result<()> {
+        for mixed in [false, true] {
+            let mut vals: Vec<u128> = (0..4096u128).map(|i| (i / 2) << 116).collect();
+            if mixed {
+                vals[2049] |= 17;
+            }
+            let original = EliasFanoU128::build(&vals);
+            let mut bytes = Vec::new();
+            original.write(&mut BufWriter::new(&mut bytes)).await?;
+            let loaded = EliasFanoU128::read_from_slice(&mut Cursor::new(&bytes))?;
+            assert_eq!(matches!(loaded.lows, Lows::ZeroOrdinals(_)), !mixed);
+            if !mixed {
+                assert!(loaded.heap_bytes() < original.heap_bytes());
+            }
+            for &v in &vals {
+                for q in [
+                    v.saturating_sub(1),
+                    v,
+                    v + 1,
+                    v | u64::MAX as u128,
+                    u128::MAX,
+                ] {
+                    let expected = vals.partition_point(|&n| n <= q);
+                    assert_eq!(loaded.upper_bound_exact(q), expected);
+                    let (a, b) = loaded.upper_bound_approx_range(q, 4);
+                    assert!(a <= expected && expected <= b);
+                }
+            }
+            let mut rewritten = Vec::new();
+            loaded.write(&mut BufWriter::new(&mut rewritten)).await?;
+            assert_eq!(bytes, rewritten);
+        }
+        Ok(())
     }
 
     #[tokio::test]

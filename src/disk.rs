@@ -45,6 +45,7 @@ pub(crate) enum Build<'a> {
 pub(crate) mod batch;
 mod buckets;
 mod columns;
+mod crc;
 mod points;
 mod residency;
 mod rows;

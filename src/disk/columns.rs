@@ -3,6 +3,10 @@
 //! point reads. Scans and merges verify the enclosing frame once.
 use super::*;
 mod encoding;
+#[cfg(test)]
+mod profile;
+#[cfg(test)]
+mod tests;
 use encoding::{ByteColumn, Column, Strings, encode};
 
 fn value(v: &Value) -> &[u8] {
@@ -102,14 +106,12 @@ struct BlockView<'a> {
 impl<'a> BlockView<'a> {
     #[inline(always)]
     fn open(payload: &'a [u8], n: usize, base: u32) -> anyhow::Result<Self> {
-        let (header, rest) = payload.split_at_checked(6).context("short column header")?;
-        let size = u16::from_le_bytes(header[..2].try_into()?) as usize;
-        let (mut meta, body) = rest.split_at_checked(size).context("short columns")?;
-        let crc = crc32fast::hash(meta) ^ base ^ n as u32;
-        ensure!(
-            crc.to_le_bytes() == header[2..],
-            "column metadata checksum mismatch"
-        );
+        let (meta, body) = sections(payload, n, base)?;
+        Self::parse(meta, body, n)
+    }
+
+    #[inline(always)]
+    fn parse(mut meta: &'a [u8], body: &'a [u8], n: usize) -> anyhow::Result<Self> {
         let flags = meta
             .split_off_first()
             .copied()
@@ -173,7 +175,7 @@ impl<'a> BlockView<'a> {
                 let (k, v) = row
                     .split_at_checked(usize::try_from(lengths.get(i)?)?)
                     .context("short hybrid key")?;
-                (k, v, verify.then(|| crc32fast::hash(row)))
+                (k, v, verify.then(|| crc::hash(row)))
             }
         };
         if let Some(crc) = crc {
@@ -223,10 +225,20 @@ pub(super) fn decode<T>(
 pub(super) fn get(
     map: &Bytes,
     g: &Group,
-    mut lanes: u64,
+    lanes: u64,
     key: &Bytes,
     ord: u64,
 ) -> anyhow::Result<Option<Value>> {
+    let n = usize::from(g.num_entries);
+    let (meta, body) = sections(payload(map, g)?, n, g.l2_offset)?;
+    if let Some(fast) = Simple::parse(meta, n)? {
+        return fast.lookup(body, map, lanes, key, ord);
+    }
+    lookup(BlockView::parse(meta, body, n)?, map, lanes, key, ord)
+}
+
+#[inline]
+fn payload<'a>(map: &'a Bytes, g: &Group) -> anyhow::Result<&'a [u8]> {
     let frame = map
         .get(g.l2_offset as usize..)
         .context("bad column address")?;
@@ -242,11 +254,16 @@ pub(super) fn get(
         }),
         "invalid column length"
     );
-    let block = BlockView::open(
-        data.get(..len).context("short column data")?,
-        g.num_entries as usize,
-        g.l2_offset,
-    )?;
+    data.get(..len).context("short column data")
+}
+
+fn lookup(
+    block: BlockView<'_>,
+    map: &Bytes,
+    mut lanes: u64,
+    key: &Bytes,
+    ord: u64,
+) -> anyhow::Result<Option<Value>> {
     while lanes != 0 {
         let i = lanes.trailing_zeros() as usize / 2;
         lanes &= lanes - 1;
@@ -257,4 +274,81 @@ pub(super) fn get(
         }
     }
     Ok(None)
+}
+
+#[inline]
+fn sections(payload: &[u8], n: usize, base: u32) -> anyhow::Result<(&[u8], &[u8])> {
+    let (header, rest) = payload.split_at_checked(6).context("short column header")?;
+    let size = u16::from_le_bytes(header[..2].try_into()?) as usize;
+    let (meta, body) = rest.split_at_checked(size).context("short columns")?;
+    let crc = crc::hash(meta) ^ base ^ n as u32;
+    ensure!(
+        crc.to_le_bytes() == header[2..],
+        "column metadata checksum mismatch"
+    );
+    Ok((meta, body))
+}
+
+// A plain KV group has zero ordinals and expiries, constant Data kind,
+// packed u32 checksums and one constant, single-byte key width. Only
+// the end offsets still need a general decoder. Match the exact wire
+// tags so every other encoding continues through BlockView.
+struct Simple<'a> {
+    checks: &'a [[u8; 4]],
+    key_len: usize,
+    ends: Column<'a>,
+}
+
+impl<'a> Simple<'a> {
+    #[inline]
+    fn parse(meta: &'a [u8], n: usize) -> anyhow::Result<Option<Self>> {
+        let Some(rest) = meta.strip_prefix(&[1, 0, 0, 65, 1, 32]) else {
+            return Ok(None);
+        };
+        let (checks, tail) = rest.split_at_checked(n * 4).context("short checksums")?;
+        let [65, key_len, ends @ ..] = tail else {
+            return Ok(None);
+        };
+        let mut src = ends;
+        let ends = Column::read(&mut src, n + 1)?;
+        ensure!(src.is_empty(), "trailing column metadata");
+        Ok(Some(Self {
+            checks: checks.as_chunks::<4>().0,
+            key_len: *key_len as usize,
+            ends,
+        }))
+    }
+
+    fn lookup(
+        &self,
+        body: &[u8],
+        map: &Bytes,
+        mut lanes: u64,
+        key: &Bytes,
+        ord: u64,
+    ) -> anyhow::Result<Option<Value>> {
+        ensure!(
+            self.ends.get(0)? == 0 && self.ends.get(self.checks.len())? == body.len() as u64,
+            "bad hybrid size"
+        );
+        while lanes != 0 {
+            let i = lanes.trailing_zeros() as usize / 2;
+            lanes &= lanes - 1;
+            let row = self.ends.slice(body, i)?;
+            let (k, v) = row
+                .split_at_checked(self.key_len)
+                .context("short hybrid key")?;
+            ensure!(
+                self.checks[i] == crc::hash(row).to_le_bytes(),
+                "column row checksum mismatch"
+            );
+            if ord == 0 && k == key.as_ref() {
+                return Ok(Some(Value::Data {
+                    expiry: None,
+                    bytes: map.slice_ref(v),
+                }));
+            }
+        }
+        Ok(None)
+    }
 }

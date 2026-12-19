@@ -51,16 +51,16 @@ async fn independent_puts_report_every_failed_shard() -> anyhow::Result<()> {
         };
         assert_eq!(db.get_key(k).await?, expected);
     }
-    assert!(db.get_many_consistent(&[]).await?.is_empty());
+    assert!(db.read_batch(&[]).await?.is_empty());
     assert!(matches!(
-        db.get_many_consistent(&[(keys[0].clone(), 0), (keys[1].clone(), 0)])
+        db.read_batch(&[(keys[0].clone(), 0), (keys[1].clone(), 0)])
             .await,
         Err(GravelError::CrossShardBatch)
     ));
     let wrong = keys[1].clone();
     assert!(matches!(
         db.shard(0)?
-            .read_on_owner(async move |r| r.get_many_consistent(&[(wrong, 0)]).await)
+            .read_on_owner(async move |r| r.read_batch(&[(wrong, 0)]).await)
             .await,
         Err(GravelError::WrongShard)
     ));
@@ -73,14 +73,10 @@ async fn cas_has_one_winner_and_survives_reopen() -> anyhow::Result<()> {
     let opts = options(&dir);
     let db = ShardedDB::open(opts.clone()).await?;
     let k = Bytes::from("head");
-    assert!(
-        !db.compare_and_swap(k.clone(), Some(Bytes::new()), None)
-            .await?
-    );
+    assert!(!db.cas(k.clone(), Some(Bytes::new()), None).await?);
     for expected in [None, Some(Bytes::from("base"))] {
         let results = futures::future::join_all(
-            (0u8..32)
-                .map(|id| db.compare_and_swap(k.clone(), expected.clone(), Some(vec![id].into()))),
+            (0u8..32).map(|id| db.cas(k.clone(), expected.clone(), Some(vec![id].into()))),
         )
         .await;
         let successes: Vec<_> = results
@@ -91,28 +87,19 @@ async fn cas_has_one_winner_and_survives_reopen() -> anyhow::Result<()> {
         assert_eq!(successes.len(), 1);
         let winner = Bytes::from(vec![successes[0] as u8]);
         assert_eq!(db.get_key(&k).await?, Some(winner.clone()));
-        assert!(
-            db.compare_and_swap(k.clone(), Some(winner), Some("base".into()))
-                .await?
-        );
+        assert!(db.cas(k.clone(), Some(winner), Some("base".into())).await?);
         db.flush().await?;
     }
+    assert!(db.cas(k.clone(), Some("base".into()), None).await?);
     assert!(
-        db.compare_and_swap(k.clone(), Some("base".into()), None)
-            .await?
-    );
-    assert!(
-        !db.compare_and_swap(k.clone(), Some("base".into()), Some("stale".into()))
+        !db.cas(k.clone(), Some("base".into()), Some("stale".into()))
             .await?
     );
     db.close().await?;
     let db = ShardedDB::open(opts).await?;
     assert_eq!(db.get_key(&k).await?, None);
-    assert!(
-        db.compare_and_swap(k.clone(), None, Some(Bytes::new()))
-            .await?
-    );
-    assert!(!db.compare_and_swap(k, None, None).await?);
+    assert!(db.cas(k.clone(), None, Some(Bytes::new())).await?);
+    assert!(!db.cas(k, None, None).await?);
     db.close().await
 }
 
@@ -137,17 +124,17 @@ async fn ordinal_visibility_expiry_and_wal() -> anyhow::Result<()> {
         (k.clone(), 0),
     ];
     assert_eq!(
-        db.get_many_consistent(&pts).await?,
+        db.read_batch(&pts).await?,
         [None, Some("plain".into()), None, Some("plain".into())]
     );
     assert!(
-        db.compare_and_swap_at(k.clone(), u64::MAX, None, Some("new".into()))
+        db.cas_at(k.clone(), u64::MAX, None, Some("new".into()))
             .await?
     );
     drop(db);
     let db = DB::open(opts).await?;
     assert_eq!(
-        db.get_many_consistent(&pts).await?,
+        db.read_batch(&pts).await?,
         [
             Some("new".into()),
             Some("plain".into()),
@@ -187,7 +174,7 @@ async fn consistent_across_windows_and_maintenance() -> anyhow::Result<()> {
         },
         async {
             for _ in 0..64 {
-                let rows = db.get_many_consistent(&pts).await?;
+                let rows = db.read_batch(&pts).await?;
                 assert_eq!(rows.len(), pts.len());
                 assert!(rows[0].is_some() && rows.iter().all(|v| v == &rows[0]));
             }
@@ -197,7 +184,7 @@ async fn consistent_across_windows_and_maintenance() -> anyhow::Result<()> {
     writes?;
     reads?;
     assert_eq!(
-        db.get_many_consistent(&pts).await?,
+        db.read_batch(&pts).await?,
         vec![Some(Bytes::from(vec![24])); 96]
     );
     db.close().await
@@ -212,20 +199,20 @@ async fn point_only_rejects_nonzero_ordinals() -> anyhow::Result<()> {
     let db = unsafe { ShardedDB::open_mmap(opts).await? };
     let k = Bytes::from("point");
     assert!(matches!(
-        db.compare_and_swap_at(k.clone(), 1, None, None).await,
+        db.cas_at(k.clone(), 1, None, None).await,
         Err(GravelError::PointOnly)
     ));
     assert!(matches!(
-        db.get_many_consistent(&[(k.clone(), 1)]).await,
+        db.read_batch(&[(k.clone(), 1)]).await,
         Err(GravelError::PointOnly)
     ));
     db.put_many([(k.clone(), "first".into())]).await?;
     db.flush().await?;
     assert_eq!(
-        db.get_many_consistent(&[(k.clone(), 0)]).await?,
+        db.read_batch(&[(k.clone(), 0)]).await?,
         [Some("first".into())]
     );
-    assert!(db.compare_and_swap(k, Some("first".into()), None).await?);
+    assert!(db.cas(k, Some("first".into()), None).await?);
     db.close().await
 }
 
@@ -236,10 +223,7 @@ async fn damaged_data_is_neither_a_miss_nor_a_conflict() -> anyhow::Result<()> {
     opts.blocks.compression = gravel::Compression::Raw;
     let k = Bytes::from("record");
     let db = DB::open(opts.clone()).await?;
-    assert!(
-        db.compare_and_swap(k.clone(), None, Some("old".into()))
-            .await?
-    );
+    assert!(db.cas(k.clone(), None, Some("old".into())).await?);
     db.flush().await?;
     drop(db);
     let path = dir.path().join("1.data.grvl");
@@ -247,12 +231,8 @@ async fn damaged_data_is_neither_a_miss_nor_a_conflict() -> anyhow::Result<()> {
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(path, bytes)?;
     let db = DB::open(opts).await?;
-    assert!(db.get_many_consistent(&[(k.clone(), 0)]).await.is_err());
-    assert!(
-        db.compare_and_swap(k.clone(), None, Some("new".into()))
-            .await
-            .is_err()
-    );
+    assert!(db.read_batch(&[(k.clone(), 0)]).await.is_err());
+    assert!(db.cas(k.clone(), None, Some("new".into())).await.is_err());
     assert!(db.get_key(&k).await.is_err());
     Ok(())
 }
@@ -272,7 +252,7 @@ async fn cas_and_plain_updates_share_one_writer() -> anyhow::Result<()> {
         let mut plain = WriteBatch::new();
         plain.put(key.clone(), "unconditional".into());
         let (cas, update) = tokio::join!(
-            db.compare_and_swap(key.clone(), Some("old".into()), Some("conditional".into())),
+            db.cas(key.clone(), Some("old".into()), Some("conditional".into())),
             db.update(plain)
         );
         update?;

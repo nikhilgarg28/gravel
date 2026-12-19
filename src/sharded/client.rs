@@ -75,6 +75,13 @@ impl ShardClient<'_> {
         let (shard, count) = (self.shard, self.count);
         let run: LocalRead = Box::new(move |db| {
             Box::pin(async move {
+                let db = match db {
+                    Ok(db) => db,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
                 let reader = ShardReader {
                     db: db.as_deref(),
                     shard,
@@ -118,10 +125,7 @@ impl ShardReader<'_> {
     }
 
     /// Capture one shard view and one expiry time for all points.
-    pub async fn get_many_consistent(
-        &self,
-        points: &[(Bytes, u64)],
-    ) -> GravelResult<Vec<Option<Bytes>>> {
+    pub async fn read_batch(&self, points: &[(Bytes, u64)]) -> GravelResult<Vec<Option<Bytes>>> {
         for (k, o) in points {
             if self.point_only && *o != 0 {
                 return Err(GravelError::PointOnly);
@@ -129,7 +133,7 @@ impl ShardReader<'_> {
             checked_hash(k, self.shard, self.count)?;
         }
         match self.db {
-            Some(db) => db.get_many_consistent(points).await,
+            Some(db) => db.read_batch(points).await,
             None => Ok(vec![None; points.len()]),
         }
     }

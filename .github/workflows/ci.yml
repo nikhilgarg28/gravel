@@ -38,6 +38,7 @@ jobs:
           cargo bench --locked --features bench-metrics --bench reads -- --quick --index-model --paged
           cargo bench --locked --features bench-metrics --bench reads -- --quick --index-model --offsets
           cargo bench --locked --bench shards -- --quick
+          cargo bench --locked --bench lifecycle -- --quick
           cargo bench --locked --bench working_set -- --quick
           cargo bench --locked --bench tiers -- --quick
           cargo bench --locked --features bench-metrics --bench residency -- --quick

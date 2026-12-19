@@ -12,10 +12,10 @@ pub(super) struct Barrier {
 }
 
 impl Barrier {
-    async fn snapshot(shards: &[Option<Rc<DB>>]) -> GravelResult<Snapshot> {
+    async fn snapshot(shards: &[Slot]) -> GravelResult<Snapshot> {
         let mut runs = Vec::with_capacity(shards.len());
         for shard in shards {
-            runs.push(if let Some(db) = shard {
+            runs.push(if let Some(db) = shard.resolve(false).await? {
                 db.flush().await?;
                 db.trim_candidates().await
             } else {
@@ -25,7 +25,7 @@ impl Barrier {
         Ok(runs)
     }
 
-    pub(super) async fn run(self, shards: &[Option<Rc<DB>>]) {
+    pub(super) async fn run(self, shards: &[Slot]) {
         // A cancelled coordinator releases all workers waiting for targets.
         let snapshot = Self::snapshot(shards).await;
         let failed = snapshot.is_err();
@@ -36,7 +36,7 @@ impl Barrier {
             return;
         };
         for (shard, target) in shards.iter().zip(targets) {
-            if let Some(db) = shard
+            if let Some(db) = shard.db.get()
                 && target != u64::MAX
                 && let Err(e) = db.trim_published(target).await
             {

@@ -125,7 +125,12 @@ impl DB {
     }
 
     pub(crate) async fn lock_directory(dir: &std::path::Path) -> Result<DirectoryLock> {
-        fs::create_dir_all(dir).await?;
+        let dir = dir.to_owned();
+        tokio::task::spawn_blocking(move || Self::lock_directory_sync(&dir)).await?
+    }
+
+    pub(crate) fn lock_directory_sync(dir: &std::path::Path) -> Result<DirectoryLock> {
+        std::fs::create_dir_all(dir)?;
         let lock = std::fs::File::options()
             .read(true)
             .write(true)
@@ -329,6 +334,19 @@ impl DB {
         self.0.view.read().await.runs.stats()
     }
 
+    // Called only after the owner has drained foreground requests. Wait for
+    // sealed tables, but leave the active memtable recoverable in its WAL.
+    pub(crate) async fn shutdown(&self) -> GravelResult<()> {
+        self.0.drain().await?;
+        let mut writer = self.0.writer.lock().await;
+        writer.check()?;
+        if writer.wal_bytes != 0 {
+            let result = writer.wal.flush().await;
+            writer.record(result)?;
+        }
+        Ok(())
+    }
+
     /// Sync all prior writes and wait for their publication as immutable tables.
     pub async fn flush(&self) -> GravelResult<()> {
         let db = self.0.clone();
@@ -507,10 +525,7 @@ impl DB {
 
     /// Read one shard at one instant, including TTLs. Preserves input
     /// order, duplicates and misses. No read lock is held over disk I/O.
-    pub async fn get_many_consistent(
-        &self,
-        points: &[(Bytes, u64)],
-    ) -> GravelResult<Vec<Option<Bytes>>> {
+    pub async fn read_batch(&self, points: &[(Bytes, u64)]) -> GravelResult<Vec<Option<Bytes>>> {
         if self.0.point_only && points.iter().any(|p| p.1 != 0) {
             return Err(GravelError::PointOnly);
         }
@@ -869,19 +884,18 @@ impl Table for DB {
 impl DB {
     /// Replace a plain key if its value equals expected. None means
     /// absence for expected and deletion for replacement.
-    pub async fn compare_and_swap(
+    pub async fn cas(
         &self,
         key: Bytes,
         expected: Option<Bytes>,
         replacement: Option<Bytes>,
     ) -> GravelResult<bool> {
-        self.compare_and_swap_at(key, 0, expected, replacement)
-            .await
+        self.cas_at(key, 0, expected, replacement).await
     }
 
     /// Compare a single (key, ordinal) under the same writer lock as
     /// update. A mismatch returns false without appending a WAL frame.
-    pub async fn compare_and_swap_at(
+    pub async fn cas_at(
         &self,
         key: Bytes,
         ordinal: u64,

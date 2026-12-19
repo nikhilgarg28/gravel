@@ -48,18 +48,17 @@ impl ShardedDB {
 
     /// Atomic plain-key comparison. None means absence for expected and
     /// deletion for replacement. Only a mismatch returns Ok(false).
-    pub async fn compare_and_swap(
+    pub async fn cas(
         &self,
         key: Bytes,
         expected: Option<Bytes>,
         replacement: Option<Bytes>,
     ) -> GravelResult<bool> {
-        self.compare_and_swap_at(key, 0, expected, replacement)
-            .await
+        self.cas_at(key, 0, expected, replacement).await
     }
 
-    /// Like [Self::compare_and_swap] for one ordinal.
-    pub async fn compare_and_swap_at(
+    /// Like [Self::cas] for one ordinal.
+    pub async fn cas_at(
         &self,
         key: Bytes,
         ordinal: u64,
@@ -81,10 +80,7 @@ impl ShardedDB {
 
     /// All points must belong to one logical shard, even with one worker.
     /// Returns a single snapshot in request order, including duplicates.
-    pub async fn get_many_consistent(
-        &self,
-        points: &[(Bytes, u64)],
-    ) -> GravelResult<Vec<Option<Bytes>>> {
+    pub async fn read_batch(&self, points: &[(Bytes, u64)]) -> GravelResult<Vec<Option<Bytes>>> {
         let Some((first, _)) = points.first() else {
             return Ok(Vec::new());
         };
@@ -94,7 +90,7 @@ impl ShardedDB {
         }
         let points = points.to_vec();
         self.shard(shard)?
-            .read_on_owner(async move |reader| reader.get_many_consistent(&points).await)
+            .read_on_owner(async move |reader| reader.read_batch(&points).await)
             .await
     }
 }

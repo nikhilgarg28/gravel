@@ -26,7 +26,7 @@ jobs:
       - run: cargo test --locked --release
       - name: Verify Linux disk backend and sharded recovery
         run: |
-          cargo test --locked --all-features --test shards --test tiers --test blocks --test clients --test mapped -- --nocapture
+          cargo test --locked --all-features --test shards --test tiers --test blocks --test clients --test mapped --test points -- --nocapture
           cargo test --locked --all-features --lib disk::batch
       - name: Verify read benchmark fixtures and metrics
         run: |
@@ -43,6 +43,9 @@ jobs:
           cargo bench --locked --bench components -- --quick
           cargo bench --locked --features bench-lmdb --bench lmdb -- --quick --inline --parallel
           cargo bench --locked --features bench-lmdb --bench lmdb -- --quick --mmap --adaptive --owner
+          cargo bench --locked --features bench-lmdb --bench small -- --quick --indexed
+          cargo bench --locked --features bench-lmdb --bench small -- --quick --indexed --filters
+          cargo bench --locked --features bench-lmdb --bench small -- --quick --writes
       - name: Check the minimum supported Rust version
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update

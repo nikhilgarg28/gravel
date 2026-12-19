@@ -4,6 +4,9 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 64-bit ordinal to a byte value. Use ordinal zero for a plain key-value
 lookup, or scan a range of ordinals within one key.
 
+For small random reads with exclusive access to the data files, see
+[indexed raw mmap](#indexed-raw-mmap) and the [owner-local measurements](benches/small.md).
+
 Immutable tables group records by key hash, key and ordinal. A compact
 Elias–Fano index locates groups. By default Gravel keeps four-byte
 group offsets for one bottommost run per shard. All other runs can
@@ -188,17 +191,62 @@ cache.close().await?;
 
 Raw hits return `Bytes` slices that own the mapping. Even one small
 slice can delay reclamation of an entire retired run. Compressed hits
-share the decoded group and still pay for decompression. Both paths
-check block checksums and row structure. Cold page faults may stall
+share the decoded group and still pay for decompression. The group
+path checks block checksums and row structure. Cold page faults may stall
 the caller or the shard owner. Paged index reads still use the selected
 I/O backend. WALs and publication retain their usual I/O paths.
 
+### Indexed raw mmap
+
+For latency-sensitive point reads, use `BlockOptions::indexed_raw()`
+with `open_mmap`. This trades additional RAM and disk space for one
+direct row lookup. It works with the existing sharding and LSM policies.
+
+```rust
+# use gravel::{BlockOptions, DBOptions, IoBackend, ShardOptions, ShardedDB};
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+# let dir = tempfile::tempdir()?;
+let mut db = DBOptions::new(dir.path().into(), 4, 8 << 20, 64);
+db.blocks = BlockOptions::indexed_raw();
+let mut opts = ShardOptions::new(db, 4);
+opts.io = IoBackend::Positional; // No ring needed for mapped data.
+// SAFETY: only Gravel controls these files for the lifetime of all slices.
+let store = unsafe { ShardedDB::open_mmap(opts).await? };
+# store.close().await?;
+# Ok(())
+# }
+```
+
+- New raw runs gain an open-addressed hash table per partition. A slot
+  contains a 32-bit tag, absolute row offset, row length and CRC. Each
+  occupied slot costs about 21.3 bytes including empty slots, both on
+  disk and in the heap. `run_stats` reports the heap payload in
+  `point_bytes`, separately from `group_bytes`.
+- Mapped point reads probe by key hash and ordinal, checksum the selected
+  row, compare the full key and ordinal, then return a shared value.
+  Errors elsewhere in that block may only surface during a scan, merge
+  or another read. Scans, compaction and ordinary file reads keep the
+  existing group index and whole-block checks.
+- The optional table follows each partition's Elias–Fano data in the
+  checksummed v3 index. Readers that understand v3 can skip the extension.
+  Mapped opens load existing point tables independently of the write
+  policy. Older runs use the group path until rewritten. The default
+  remains Zstd with the compact group index. Point tables require raw
+  encoding. The group residency setting still governs the scan index.
+
 ## Read path and maintenance
 
-Before probing individual indexes, Gravel tests a blocked Bloom filter for
+After checking active and sealed memory, Gravel goes directly to the
+point table if there is just one indexed, mapped run. Otherwise it
+searches newest first. With `link_runs = true` (the default), it first
+checks a blocked Bloom filter for
 the key across up to eight adjacent runs of the same filter size. A single
 aligned cache line contains the relevant words. False positives go through
-the normal index and full-key checks. Older v2 files without filters always
+the normal index and full-key checks. These filters cover keys, including
+tombstones, across all their ordinals. In a candidate run without a
+mapped point table, Elias–Fano locates the group and full or paged
+fingerprints can reject it before a data read. Older v2 files without filters always
 participate. Set `link_runs = false` to keep these filters out of RAM on
 reopen. New files still include them. The [benchmarks](benches/README.md)
 include [filter costs](benches/routing.md) and a
@@ -258,7 +306,11 @@ signature per group in the current partition to build its Elias–Fano
 directory. Scratch capacity follows the largest partition. The output
 Bloom filter is sized from input key counts, populated as rows pass and
 folded in place when many keys disappear. Earlier v2 runs supply an upper
-bound from filter size or row count. No list of output hashes is kept.
+bound from filter size or row count. Indexed raw builds also retain
+one partition of row descriptors and its encoded hash table during
+construction. Budget for the largest partition, including skew from
+many ordinals under one key. Each build buffers 256 KiB of data and
+64 KiB of index output.
 
 Relinking reuses untouched bands and streams surviving filter words
 directly into rebuilt bands. It reads no values. Allow for simultaneous

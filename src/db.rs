@@ -375,7 +375,7 @@ impl DB {
             return Some(result.map(|v| v.and_then(crate::Value::into_data)));
         }
         for run in view.runs.candidates(hash) {
-            match run.point(key, hash, ordinal)? {
+            match run.filtered_point(key, hash, ordinal)? {
                 Ok(Some(v)) => return Some(Ok(v.into_data())),
                 Ok(None) => continue,
                 Err(e) => return Some(Err(e)),

@@ -49,6 +49,7 @@ impl Index {
         data_len: u64,
         policy: IndexResidency,
         level: u8,
+        raw_rows: bool,
     ) -> anyhow::Result<(Self, u64)> {
         let mut index = match policy {
             IndexResidency::Offsets { min_level } if level >= min_level => {
@@ -94,6 +95,9 @@ impl Index {
                     ensure!((1..=28).contains(&group.num_entries), "invalid group size");
                     rows += u64::from(group.num_entries);
                     group.frame_bytes = frame_size(group.l2_offset, end)?;
+                    if raw_rows && matches!(index, Self::Full(_)) {
+                        rows::set_layout(&mut group, bytes[0], end)?;
+                    }
                     end = group.l2_offset.into();
                     match &index {
                         Self::Full(_) => groups.push(group),

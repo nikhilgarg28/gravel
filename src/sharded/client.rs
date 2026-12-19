@@ -95,6 +95,8 @@ impl ShardClient<'_> {
 
 impl ShardReader<'_> {
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
+        #[cfg(feature = "phase-profile")]
+        crate::phases::mark(0);
         let hash = checked_hash(key, self.shard, self.count)?;
         match self.db {
             Some(db) => db.get_hashed(key, hash, ordinal).await,

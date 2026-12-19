@@ -356,6 +356,8 @@ impl DB {
         hash: u64,
         ordinal: u64,
     ) -> GravelResult<Option<Bytes>> {
+        #[cfg(feature = "phase-profile")]
+        crate::phases::mark(1);
         let runs = {
             let view = self.0.view.read().await;
             if let Some(v) = view.memory(key, hash, ordinal) {
@@ -363,6 +365,8 @@ impl DB {
             }
             view.runs.clone()
         };
+        #[cfg(feature = "phase-profile")]
+        crate::phases::mark(2);
         for run in runs.candidates(hash) {
             if let Some(value) = run.lookup(key, hash, ordinal).await? {
                 return Ok(value.into_data());

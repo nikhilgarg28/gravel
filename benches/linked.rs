@@ -266,9 +266,9 @@ impl File {
 
 // Four interleaved blocked Bloom words, matching the production sizing
 // and bit selection for equal runs without folding.
-fn bits(h: u64) -> u64 {
+fn bits<const K: usize>(h: u64) -> u64 {
     let mut mask = 0;
-    for s in [0, 6, 12, 18, 24] {
+    for s in (0..K).map(|j| j * 6) {
         mask |= 1u64 << ((h >> s) & 63);
     }
     mask
@@ -281,6 +281,7 @@ fn bucket(h: u64, n: usize) -> usize {
 enum Layout {
     Full,
     Linked,
+    Union,
     Columns,
     Scalar,
     Offsets,
@@ -290,6 +291,7 @@ struct Fixture {
     files: Vec<File>,
     bloom: Vec<[u64; FILES]>,
     linked: Linked,
+    union: Vec<u64>,
 }
 
 impl Fixture {
@@ -297,6 +299,14 @@ impl Fixture {
         let words = (per_file * 10).div_ceil(64);
         let n = words.next_multiple_of((words.next_power_of_two() / 4).max(1));
         let mut bloom = vec![[0; FILES]; n];
+        // One four-bit-per-distinct-key blocked filter shared by all
+        // four runs. This fixture has one ordinal per distinct key.
+        let count = rows.len().div_ceil(16);
+        let mut union = vec![0u64; count];
+        for e in rows {
+            let h = (e.sig >> 64) as u64;
+            union[bucket(h, count)] |= bits::<3>(h);
+        }
         let mut files = Vec::new();
         for f in 0..FILES {
             let source: Vec<_> = rows
@@ -307,7 +317,7 @@ impl Fixture {
             assert_eq!(source.len(), per_file);
             for e in &source {
                 let h = (e.sig >> 64) as u64;
-                bloom[bucket(h, n)][f] |= bits(h);
+                bloom[bucket(h, n)][f] |= bits::<5>(h);
             }
             files.push(File::build(&source, f));
         }
@@ -315,13 +325,20 @@ impl Fixture {
             files,
             bloom,
             linked: Linked::build(rows),
+            union,
         }
     }
 
     fn bytes(&self, layout: Layout) -> usize {
         match layout {
-            Layout::Linked => {
-                self.linked.bytes()
+            Layout::Linked | Layout::Union => {
+                let extra = if matches!(layout, Layout::Union) {
+                    self.union.capacity() * 8
+                } else {
+                    0
+                };
+                extra
+                    + self.linked.bytes()
                     + self
                         .files
                         .iter()
@@ -350,11 +367,17 @@ impl Fixture {
         let h = hash(k);
         let sig = signature(h, ord);
         let tag = fingerprint(h, ord);
-        if matches!(layout, Layout::Linked) {
+        if matches!(layout, Layout::Union) {
+            let mask = bits::<3>(h);
+            if self.union[bucket(h, self.union.len())] & mask != mask {
+                return None;
+            }
+        }
+        if matches!(layout, Layout::Linked | Layout::Union) {
             return self.linked.get(&self.files, k, sig, tag);
         }
         let words = &self.bloom[bucket(h, self.bloom.len())];
-        let mask = bits(h);
+        let mask = bits::<5>(h);
         for f in (0..FILES).rev() {
             if words[f] & mask != mask {
                 continue;
@@ -397,7 +420,7 @@ impl Fixture {
                     }
                     (data, lanes)
                 }
-                Layout::Linked => unreachable!(),
+                Layout::Linked | Layout::Union => unreachable!(),
             };
             let mut lanes = lanes & ((1 << (count * 2)) - 1);
             while lanes != 0 {
@@ -444,6 +467,7 @@ fn main() {
     let mut layouts = [
         Layout::Full,
         Layout::Linked,
+        Layout::Union,
         Layout::Columns,
         Layout::Scalar,
         Layout::Offsets,
@@ -452,6 +476,9 @@ fn main() {
     for e in &rows {
         let k = key(e.id);
         let v = fixture.get(Layout::Linked, &k, e.sig as u64).unwrap();
+        let h = (e.sig >> 64) as u64;
+        let mask = bits::<3>(h);
+        assert_eq!(fixture.union[bucket(h, fixture.union.len())] & mask, mask);
         assert_eq!(v[0], 7 - e.files.leading_zeros() as u8);
         assert_eq!(v.len(), 56 + 8 * (e.id % 3));
     }
@@ -507,6 +534,8 @@ fn main() {
             }
             layouts.rotate_left(1);
         }
+        // Net stride five, so every layout leads each case.
+        layouts.rotate_left(2);
     }
 }
 

@@ -1,6 +1,7 @@
 # Read benchmarks
 
-See [adaptive encodings and 8 vs 16 files](columns.md),
+See [RawRows and Hybrid point-read profiles](hybrid.md),
+[adaptive encodings and 8 vs 16 files](columns.md),
 [ordered owner batches against LMDB](window.md), [four-file routing and columnar metadata](linked.md),
 [ordered row reads and scans](ordered.md), [point-only buckets](buckets.md), [small point reads and run filtering](small.md),
 [mmap, adaptive compression and owner-local reads](mmap.md),

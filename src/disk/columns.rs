@@ -224,7 +224,7 @@ pub(super) fn decode<T>(
 
 pub(super) fn get(
     map: &Bytes,
-    g: &Group,
+    g: &GroupHeader,
     lanes: u64,
     key: &Bytes,
     ord: u64,
@@ -238,7 +238,7 @@ pub(super) fn get(
 }
 
 #[inline]
-fn payload<'a>(map: &'a Bytes, g: &Group) -> anyhow::Result<&'a [u8]> {
+fn payload<'a>(map: &'a Bytes, g: &GroupHeader) -> anyhow::Result<&'a [u8]> {
     let frame = map
         .get(g.l2_offset as usize..)
         .context("bad column address")?;

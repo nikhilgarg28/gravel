@@ -27,7 +27,10 @@ impl Drop for DirectoryLock {
     }
 }
 
+mod trim;
+
 struct Inner {
+    track_hits: bool,
     point_only: bool,
     writer: Mutex<Writer>,
     // Serialize builds in seal order without holding the writer lock during compression.
@@ -131,7 +134,7 @@ impl DB {
     /// calling thread. Returned slices can retain entire retired files.
     ///
     /// # Safety
-    /// No other code or process may modify or truncate a published data file
+    /// No other code or process may modify or truncate a published data or index file
     /// while it can be mapped, including after close until all reads finish
     /// and every returned slice is dropped. Removing a file by unlink is safe.
     pub async unsafe fn open_mmap(mut options: DBOptions) -> Result<Self> {
@@ -292,6 +295,7 @@ impl DB {
         let sealed = Arc::new(pending.iter().map(|(m, _)| m.clone()).collect());
         let db = Self(Arc::new(Inner {
             point_only: options.point_only,
+            track_hits: options.cache_limits.is_some(),
             writer: Mutex::new(Writer {
                 manifest,
                 wal,
@@ -356,6 +360,18 @@ impl DB {
         self.get_hashed(key, crate::utils::hash(key), ordinal).await
     }
 
+    #[inline]
+    fn materialize(&self, run: &DiskTable, value: crate::Value) -> Option<Bytes> {
+        let data = value.into_data();
+        if self.0.track_hits && data.is_some() {
+            run.last_use.store(
+                crate::disk::timestamp(std::time::SystemTime::now()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        data
+    }
+
     // Resolve memory, mapped row indexes and definitive misses without a
     // task per point. Other candidates continue through the async path.
     pub(crate) fn try_resident(
@@ -371,12 +387,14 @@ impl DB {
         if let Some(v) = view.memory(key, hash, ordinal) {
             return Some(Ok(v.into_data()));
         }
-        if let Some(result) = view.runs.single().and_then(|t| t.point(key, hash, ordinal)) {
-            return Some(result.map(|v| v.and_then(crate::Value::into_data)));
+        if let Some(t) = view.runs.single()
+            && let Some(result) = t.point(key, hash, ordinal)
+        {
+            return Some(result.map(|v| v.and_then(|v| self.materialize(t, v))));
         }
         for run in view.runs.candidates(hash) {
             match run.filtered_point(key, hash, ordinal)? {
-                Ok(Some(v)) => return Some(Ok(v.into_data())),
+                Ok(Some(v)) => return Some(Ok(self.materialize(run, v))),
                 Ok(None) => continue,
                 Err(e) => return Some(Err(e)),
             }
@@ -410,7 +428,7 @@ impl DB {
                     Some(None) => continue,
                     Some(Some(hit)) => {
                         hit.prefetch();
-                        pending[i] = Some(hit);
+                        pending[i] = Some((run, hit));
                         break;
                     }
                 }
@@ -418,11 +436,11 @@ impl DB {
         }
         drop(view);
         for (i, (key, ordinal)) in points.iter().enumerate() {
-            if let Some(hit) = pending[i] {
+            if let Some((run, hit)) = pending[i] {
                 let Some(value) = hit.read(key, *ordinal)? else {
                     return Ok(false);
                 };
-                out[i] = value.into_data();
+                out[i] = self.materialize(run, value);
             }
         }
         Ok(true)
@@ -444,12 +462,14 @@ impl DB {
             }
             view.runs.clone()
         };
-        if let Some(result) = runs.single().and_then(|t| t.point(key, hash, ordinal)) {
-            return result.map(|v| v.and_then(crate::Value::into_data));
+        if let Some(t) = runs.single()
+            && let Some(result) = t.point(key, hash, ordinal)
+        {
+            return result.map(|v| v.and_then(|v| self.materialize(t, v)));
         }
         for run in runs.candidates(hash) {
             if let Some(value) = run.lookup(key, hash, ordinal).await? {
-                return Ok(value.into_data());
+                return Ok(self.materialize(run, value));
             }
         }
         Ok(None)

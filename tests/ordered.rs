@@ -53,6 +53,7 @@ async fn fixed_and_variable_groups_support_all_residencies_and_normal_file_reads
     for policy in [
         IndexResidency::Full,
         IndexResidency::Bottommost,
+        IndexResidency::Offsets { min_level: 0 },
         IndexResidency::Paged { min_level: 0 },
     ] {
         opts.index_residency = policy;
@@ -115,7 +116,7 @@ async fn mixed_versions_and_residency_changes_survive_tiered_merge_and_compactio
     db.flush().await.unwrap();
     let stats = db.run_stats().await;
     assert_eq!(stats.len(), 2);
-    assert_eq!(stats[0].index, ResidentIndex::Offsets);
+    assert_eq!(stats[0].index, ResidentIndex::Mapped);
     assert_eq!(stats[1].index, ResidentIndex::Full);
     let expected: Vec<_> = (0..512)
         .filter_map(|i| match i % 4 {
@@ -184,7 +185,8 @@ async fn sharded_point_and_scan_check_exact_ordinal_even_with_a_tag_collision() 
 async fn selected_crc_and_full_scan_crc_detect_damage() {
     for variable in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let opts = options(&dir);
+        let mut opts = options(&dir);
+        opts.index_residency = IndexResidency::Bottommost;
         let key = Bytes::from("k");
         let db = mapped(opts.clone()).await;
         let mut batch = WriteBatch::new();

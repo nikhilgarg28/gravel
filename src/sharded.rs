@@ -12,6 +12,7 @@ use tokio::fs;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 mod client;
+mod trim;
 mod wake;
 pub use client::{ShardClient, ShardReader};
 type LocalRead =
@@ -89,6 +90,7 @@ struct Point {
 type Matches = Vec<(usize, Option<Bytes>)>;
 enum Request {
     Local(LocalRead),
+    Trim(trim::Barrier),
     Stats(Reply<Vec<crate::RunStats>>),
     Many(Vec<Point>, Reply<Matches>),
     Get(Bytes, u64, u64, Reply<Option<Bytes>>),
@@ -123,7 +125,7 @@ impl ShardedDB {
     /// calling thread. Returned slices can retain entire retired files.
     ///
     /// # Safety
-    /// No other code or process may modify or truncate a published data file
+    /// No other code or process may modify or truncate a published data or index file
     /// while it can be mapped, including after close until all reads finish
     /// and every returned slice is dropped. Removing a file by unlink is safe.
     pub async unsafe fn open_mmap(mut options: ShardOptions) -> Result<Self> {
@@ -452,6 +454,11 @@ async fn serve(
             loop {
                 let next = rx.recv().await;
                 let (shard, op) = match next {
+                    Some((_, Request::Trim(barrier))) => {
+                        let _permits = permits.acquire_many(options.queue_depth as u32).await?;
+                        barrier.run(&shards).await;
+                        continue;
+                    }
                     Some((_, Request::Maintain { .. })) | None => {
                         // This dispatcher is the only permit issuer. Holding every
                         // permit is a barrier for all previously submitted tasks.
@@ -540,6 +547,7 @@ async fn serve(
                         Request::Local(_)
                         | Request::Many(..)
                         | Request::Get(..)
+                        | Request::Trim(_)
                         | Request::Maintain { .. } => {
                             unreachable!()
                         }
@@ -562,6 +570,7 @@ async fn serve(
                             Request::Local(_)
                             | Request::Many(..)
                             | Request::Get(..)
+                            | Request::Trim(_)
                             | Request::Maintain { .. } => {
                                 unreachable!()
                             }

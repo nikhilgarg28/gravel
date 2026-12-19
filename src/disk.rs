@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub struct DiskTable {
     incarnation: u64,
+    pub(crate) last_use: std::sync::atomic::AtomicU64,
     pub(crate) file_bytes: u64,
     pub(crate) level: u8,
     pub(crate) row_bytes: u64,
@@ -54,6 +55,12 @@ use residency::{Index, Scratch};
 pub(crate) use rows::Probe;
 mod merge;
 
+pub(crate) fn timestamp(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
 impl DiskTable {
     pub(crate) fn partitions(&self) -> u64 {
         self.num_partitions
@@ -63,7 +70,7 @@ impl DiskTable {
         Self::open_with_index(
             id,
             dir,
-            crate::IndexResidency::Offsets { min_level: 0 },
+            (crate::IndexResidency::Offsets { min_level: 0 }, None),
             false,
             false,
             false,
@@ -104,19 +111,10 @@ impl DiskTable {
         options: &crate::DBOptions,
         deepest_seen: Option<u8>,
     ) -> anyhow::Result<Self> {
-        use crate::IndexResidency;
-        let policy = match (options.index_residency, deepest_seen) {
-            (IndexResidency::Bottommost, None) => IndexResidency::Offsets { min_level: 0 },
-            (IndexResidency::Bottommost, Some(u8::MAX)) => IndexResidency::Full,
-            (IndexResidency::Bottommost, Some(level)) => IndexResidency::Offsets {
-                min_level: level + 1,
-            },
-            (policy, _) => policy,
-        };
         Self::open_with_index(
             id,
             options.data_dir.clone(),
-            policy,
+            (options.index_residency, deepest_seen),
             options.link_runs,
             options.mmap,
             options.point_only,
@@ -131,14 +129,13 @@ impl DiskTable {
     ) -> anyhow::Result<Self> {
         use crate::IndexResidency;
         let policy = match options.index_residency {
-            IndexResidency::Bottommost if bottom => IndexResidency::Offsets { min_level: 0 },
-            IndexResidency::Bottommost => IndexResidency::Full,
+            IndexResidency::Bottommost if !bottom => IndexResidency::Full,
             policy => policy,
         };
         Self::open_with_index(
             id,
             options.data_dir.clone(),
-            policy,
+            (policy, None),
             options.link_runs,
             options.mmap,
             options.point_only,
@@ -158,12 +155,32 @@ impl DiskTable {
             return Ok(None);
         }
         match (&self.l1_groups, bottom) {
+            (Index::Full(_), true) if options.mmap && matches!(self.version, 5..=7) => {
+                let table = Self::open_with_index(
+                    self.id,
+                    options.data_dir.clone(),
+                    (crate::IndexResidency::Bottommost, None),
+                    false,
+                    true,
+                    false,
+                )
+                .await?;
+                table.last_use.store(
+                    self.last_use.load(std::sync::atomic::Ordering::Relaxed),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                Ok(Some(table))
+            }
             (Index::Full(_), true) => {
                 let Some(l1_groups) = self.l1_groups.to_offsets(self.data_len) else {
                     return Ok(None);
                 };
                 Ok(Some(Self {
                     incarnation: self.incarnation,
+                    last_use: self
+                        .last_use
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .into(),
                     file_bytes: self.file_bytes,
                     level: self.level,
                     row_bytes: self.row_bytes,
@@ -181,18 +198,22 @@ impl DiskTable {
                     data_len: self.data_len,
                 }))
             }
-            (Index::Offsets(_), false) => {
+            (Index::Offsets(_) | Index::Mapped(_), false) => {
                 // A previously skipped run can be overtaken by a deeper
                 // promotion. Recover its fingerprints from the checked file.
                 let table = Self::open_with_index(
                     self.id,
                     options.data_dir.clone(),
-                    crate::IndexResidency::Full,
+                    (crate::IndexResidency::Full, None),
                     false,
                     options.mmap,
                     false,
                 )
                 .await?;
+                table.last_use.store(
+                    self.last_use.load(std::sync::atomic::Ordering::Relaxed),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 Ok(Some(table))
             }
             _ => Ok(None),
@@ -202,7 +223,7 @@ impl DiskTable {
     async fn open_with_index(
         id: TableId,
         dir: PathBuf,
-        policy: crate::IndexResidency,
+        policy: (crate::IndexResidency, Option<u8>),
         link_runs: bool,
         mmap: bool,
         point_only: bool,
@@ -229,7 +250,7 @@ impl DiskTable {
     fn read_index(
         id: TableId,
         dir: PathBuf,
-        policy: crate::IndexResidency,
+        policy: (crate::IndexResidency, Option<u8>),
         link_runs: bool,
         mmap: bool,
     ) -> anyhow::Result<Self> {
@@ -258,10 +279,11 @@ impl DiskTable {
         let data_file = Arc::new(std::fs::File::open(
             dir.join(format!("{}.data.grvl", id.as_u64())),
         )?);
-        ensure!(
-            data_file.metadata()?.len() == data_len,
-            "data file length mismatch"
+        let metadata = data_file.metadata()?;
+        let last_use = std::sync::atomic::AtomicU64::new(
+            metadata.modified().map(timestamp).unwrap_or_default(),
         );
+        ensure!(metadata.len() == data_len, "data file length mismatch");
         let footer = Footer::read_sync(&mut Cursor::new(&tail[..64]))?;
 
         // Read partition positions array
@@ -352,6 +374,7 @@ impl DiskTable {
             )?;
             return Ok(Self {
                 incarnation: crate::block_cache::incarnation(),
+                last_use,
                 level,
                 row_bytes,
                 file_bytes: data_len + index_len,
@@ -409,6 +432,7 @@ impl DiskTable {
             policy,
             level,
             footer.version,
+            mmap,
         )?;
         let key_count = if &footer._padding[21..25] == b"KEY1" {
             let keys = u64::from_le_bytes(footer._padding[25..33].try_into()?);
@@ -422,6 +446,7 @@ impl DiskTable {
         };
         Ok(Self {
             incarnation: crate::block_cache::incarnation(),
+            last_use,
             level,
             row_bytes,
             file_bytes: data_len + index_len,
@@ -653,10 +678,12 @@ async fn write_groups(
                 .checked_add(size.try_into()?)
                 .context("table exceeds 32-bit offsets")?;
             let group = Group {
-                l2_offset,
-                count_and_layout: entries.len() as u8,
+                header: GroupHeader {
+                    l2_offset,
+                    count_and_layout: entries.len() as u8,
+                    frame_bytes: layout,
+                },
                 fps,
-                frame_bytes: layout,
             };
             group.write(index_writer).await?;
         }
@@ -872,10 +899,29 @@ const _: () = assert!(std::mem::size_of::<Group>() == 64, "Group must be 64 byte
 // is encoded explicitly by write/read_sync and remains unchanged.
 #[repr(C, align(64))]
 struct Group {
+    header: GroupHeader,
+    fps: [u16; 28],
+}
+
+// A staged probe only needs these eight bytes once it has the lane mask.
+// No pointer to a temporary decoded mmap group escapes the lookup.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct GroupHeader {
     l2_offset: u32,
     count_and_layout: u8,
     frame_bytes: [u8; 3],
-    fps: [u16; 28],
+}
+impl std::ops::Deref for Group {
+    type Target = GroupHeader;
+    fn deref(&self) -> &GroupHeader {
+        &self.header
+    }
+}
+impl std::ops::DerefMut for Group {
+    fn deref_mut(&mut self) -> &mut GroupHeader {
+        &mut self.header
+    }
 }
 impl Group {
     // The last vector overlaps the preceding four lanes. OR'ing the masks
@@ -963,9 +1009,11 @@ impl Group {
         }
         ensure!(buf[7] <= 28, "invalid group count");
         Ok(Self {
-            frame_bytes: [0; 3],
-            l2_offset: u32::from_le_bytes(buf[3..7].try_into().unwrap()),
-            count_and_layout: buf[7],
+            header: GroupHeader {
+                frame_bytes: [0; 3],
+                l2_offset: u32::from_le_bytes(buf[3..7].try_into().unwrap()),
+                count_and_layout: buf[7],
+            },
             fps,
         })
     }
@@ -1182,7 +1230,9 @@ impl Frame {
             mapped: table.mapped.clone(),
             version: table.version,
             offset: group.l2_offset.into(),
-            size: if matches!(table.version, 5 | 7) && matches!(table.l1_groups, Index::Full(_)) {
+            size: if matches!(table.version, 5 | 7)
+                && matches!(table.l1_groups, Index::Full(_) | Index::Mapped(_))
+            {
                 compact::frame_len(group)
             } else {
                 u32::from_le_bytes([a, b, c, 0]) as usize
@@ -1526,19 +1576,30 @@ impl DiskTable {
         if !matches!(self.version, 5..=7) {
             return None;
         }
-        let Index::Full(parts) = &self.l1_groups else {
-            return None;
-        };
         let map = self.mapped.as_ref()?;
         let p = utils::partition_from_hash(hash, self.num_partitions) as usize;
-        Some(rows::probe(
-            map,
-            &self.l0_efs[p],
-            &parts[p],
-            hash,
-            ordinal,
-            self.version == 6,
-        ))
+        let ef = &self.l0_efs[p];
+        let group = match &self.l1_groups {
+            Index::Full(parts) => rows::probe(
+                map,
+                ef,
+                |i| Ok(std::borrow::Cow::Borrowed(&parts[p][i])),
+                hash,
+                ordinal,
+                self.version == 6,
+            ),
+            Index::Mapped(index) => rows::probe(
+                map,
+                ef,
+                |i| index.group(p, i, ef.len()).map(std::borrow::Cow::Owned),
+                hash,
+                ordinal,
+                self.version == 6,
+            ),
+            _ => return None,
+        };
+        // A decode error must retry the ordinary checked path, never become a miss.
+        group.ok()
     }
 
     // This entry is only reached after the cross-run Bloom check. The
@@ -1747,9 +1808,11 @@ mod tests {
         assert_eq!(std::mem::align_of::<Group>(), 64);
         for n in 0..=28 {
             let mut group = Group {
-                count_and_layout: n,
-                l2_offset: 0,
-                frame_bytes: [0; 3],
+                header: GroupHeader {
+                    count_and_layout: n,
+                    l2_offset: 0,
+                    frame_bytes: [0; 3],
+                },
                 fps: [0; 28],
             };
             for (i, fp) in group.fps[..n as usize].iter_mut().enumerate() {
@@ -1781,9 +1844,11 @@ mod tests {
     #[test]
     fn cached_lanes_check_colliding_keys_ordinals_and_tombstones() {
         let group = Group {
-            count_and_layout: 28,
-            l2_offset: 0,
-            frame_bytes: [0; 3],
+            header: GroupHeader {
+                count_and_layout: 28,
+                l2_offset: 0,
+                frame_bytes: [0; 3],
+            },
             fps: [17; 28],
         };
         let lanes = group.matching_lanes::<0xffff>(17);
@@ -1838,9 +1903,11 @@ mod tests {
     fn short_scans_filter_on_both_bytes_including_the_last_ordinal() {
         let hash = utils::hash(b"sparse");
         let mut group = Group {
-            count_and_layout: 1,
-            l2_offset: 0,
-            frame_bytes: [0; 3],
+            header: GroupHeader {
+                count_and_layout: 1,
+                l2_offset: 0,
+                frame_bytes: [0; 3],
+            },
             fps: [0; 28],
         };
         group.fps[0] = utils::fingerprint(hash, u64::MAX);
@@ -1873,7 +1940,7 @@ mod tests {
         let table = DiskTable::open_with_index(
             id,
             dir.path().to_owned(),
-            crate::IndexResidency::Full,
+            (crate::IndexResidency::Full, None),
             false,
             false,
             false,

@@ -7,9 +7,11 @@ fn frame(entries: &[(Bytes, u64, u64, Value)]) -> (Group, Bytes) {
     out.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
     out.extend_from_slice(&payload);
     let g = Group {
-        l2_offset: 0,
-        count_and_layout: entries.len() as u8,
-        frame_bytes: out.len().to_le_bytes()[..3].try_into().unwrap(),
+        header: GroupHeader {
+            l2_offset: 0,
+            count_and_layout: entries.len() as u8,
+            frame_bytes: out.len().to_le_bytes()[..3].try_into().unwrap(),
+        },
         fps: [0; 28],
     };
     (g, out.into())

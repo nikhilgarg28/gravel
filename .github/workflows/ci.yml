@@ -41,7 +41,7 @@ jobs:
           cargo bench --locked --features bench-metrics --bench residency -- --quick
           cargo bench --locked --bench scaling -- --quick
           cargo bench --locked --bench components -- --quick
-          cargo bench --locked --features bench-lmdb --bench lmdb -- --quick --inline
+          cargo bench --locked --features bench-lmdb --bench lmdb -- --quick --inline --parallel
       - name: Check the minimum supported Rust version
         run: |
           rustup toolchain install 1.89.0 --profile minimal --no-self-update

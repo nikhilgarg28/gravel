@@ -68,7 +68,63 @@ impl Engine<'_> {
     }
 }
 
+// Four independent calling threads also let LMDB use four native readers.
+// Hold replies until all clients finish so verification stays outside the clock.
+fn parallel(
+    engine: &Engine<'_>,
+    points: &[(Bytes, u64)],
+    checks: &[Option<u64>],
+    width: usize,
+) -> Result<(Vec<u128>, u128)> {
+    let gate = std::sync::Barrier::new(4);
+    let rt = tokio::runtime::Handle::current();
+    assert_eq!(points.len() % (4 * width), 0);
+    let results = std::thread::scope(|scope| {
+        let clients: Vec<_> = points
+            .chunks_exact(points.len() / 4)
+            .map(|chunk| {
+                let (rt, gate) = (&rt, &gate);
+                scope.spawn(move || -> Result<_> {
+                    let mut replies = Vec::with_capacity(chunk.len() / width);
+                    gate.wait();
+                    let start = Instant::now();
+                    rt.block_on(async {
+                        for batch in chunk.chunks_exact(width) {
+                            let now = Instant::now();
+                            let values = engine.read(batch).await?;
+                            replies.push((now.elapsed().as_nanos(), values));
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })?;
+                    Ok((start, Instant::now(), replies))
+                })
+            })
+            .collect();
+        clients
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let start = results.iter().map(|r| r.0).min().unwrap();
+    let end = results.iter().map(|r| r.1).max().unwrap();
+    let mut times = Vec::new();
+    for ((ns, values), expected) in results
+        .into_iter()
+        .flat_map(|r| r.2)
+        .zip(checks.chunks_exact(width))
+    {
+        assert_eq!(values.len(), width);
+        for (v, want) in values.iter().zip(expected) {
+            assert_eq!(v.as_deref().map(xxh3_64), *want);
+        }
+        times.push(ns);
+    }
+    assert_eq!(times.len() * width, points.len());
+    Ok((times, (end - start).as_nanos()))
+}
+
 async fn run(size: usize, quick: bool) -> Result<()> {
+    let concurrent = std::env::args().any(|s| s == "--parallel");
     let n = if quick { 256 } else { (320 << 20) / size };
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("gravel");
@@ -87,7 +143,18 @@ async fn run(size: usize, quick: bool) -> Result<()> {
             zstd_level: 3,
         };
     }
-    eprintln!("Gravel {:?}, {:?}", opts.io, opts.db.blocks);
+    for arg in std::env::args() {
+        if let Some(bytes) = arg.strip_prefix("--block-bytes=") {
+            opts.db.blocks.target_bytes = bytes.parse()?;
+        }
+        if let Some(level) = arg.strip_prefix("--zstd-level=") {
+            opts.db.blocks.zstd_level = level.parse()?;
+        }
+    }
+    eprintln!(
+        "Gravel {:?}, {:?}, parallel={concurrent}",
+        opts.io, opts.db.blocks
+    );
     let db = ShardedDB::open(opts.clone()).await?;
     let path = dir.path().join("lmdb");
     std::fs::create_dir(&path)?;
@@ -128,7 +195,7 @@ async fn run(size: usize, quick: bool) -> Result<()> {
     let lm_size = std::fs::metadata(path.join("data.mdb"))?.len();
     for (case, width) in [("single", 1), ("batch", 64), ("repeat8", 64), ("miss", 64)] {
         let count = if quick {
-            128
+            256
         } else {
             match size {
                 256 => 16384,
@@ -156,25 +223,33 @@ async fn run(size: usize, quick: bool) -> Result<()> {
         ];
         for trial in 1..=if quick { 1 } else { 3 } {
             for (name, engine) in &engines {
-                let mut times = Vec::with_capacity(count / width);
-
-                for (batch, expected) in points
-                    .chunks_exact(width)
-                    .zip(checks.chunks_exact(width))
-                    .take(128 / width)
-                    .chain(points.chunks_exact(width).zip(checks.chunks_exact(width)))
-                {
-                    let begin = Instant::now();
-                    let results = engine.read(batch).await?;
-                    let ns = begin.elapsed().as_nanos();
-                    assert_eq!(results.len(), expected.len());
-                    for (v, want) in results.iter().zip(expected) {
-                        assert_eq!(v.as_deref().map(xxh3_64), *want);
+                let (mut times, elapsed) = if concurrent {
+                    for batch in points[..128].chunks_exact(width) {
+                        engine.read(batch).await?;
                     }
-                    times.push(ns);
-                }
-                times.drain(..128 / width);
-                let elapsed = times.iter().sum::<u128>();
+                    parallel(engine, &points, &checks, width)?
+                } else {
+                    let mut times = Vec::with_capacity(count / width);
+
+                    for (batch, expected) in points
+                        .chunks_exact(width)
+                        .zip(checks.chunks_exact(width))
+                        .take(128 / width)
+                        .chain(points.chunks_exact(width).zip(checks.chunks_exact(width)))
+                    {
+                        let begin = Instant::now();
+                        let results = engine.read(batch).await?;
+                        let ns = begin.elapsed().as_nanos();
+                        assert_eq!(results.len(), expected.len());
+                        for (v, want) in results.iter().zip(expected) {
+                            assert_eq!(v.as_deref().map(xxh3_64), *want);
+                        }
+                        times.push(ns);
+                    }
+                    times.drain(..128 / width);
+                    let elapsed = times.iter().sum::<u128>();
+                    (times, elapsed)
+                };
                 times.sort_unstable();
                 let rate = count as u128 * 1_000_000_000 / elapsed;
                 let (disk, heap) = if *name == "gravel" {
@@ -195,9 +270,55 @@ async fn run(size: usize, quick: bool) -> Result<()> {
     Ok(())
 }
 
+// Time publication of a single preloaded memtable. Keep WAL insertion,
+// fixture generation and readback outside the measured interval.
+async fn flush_sweep(quick: bool) -> Result<()> {
+    let count = if quick { 256 } else { 16_384 };
+    let rows: Vec<_> = (0..count).map(|i| (key(i), value(i, 4096))).collect();
+    let mut policies = [(16, 1), (16, 3), (16, -2), (4, 1), (64, 1)];
+    println!("target_kib,zstd_level,trial,value_bytes,records,flush_ns,file_bytes,group_bytes");
+    for trial in 1..=if quick { 1 } else { 5 } {
+        for (target, level) in policies {
+            let dir = tempfile::tempdir()?;
+            let mut opts = DBOptions::new(dir.path().into(), 4, 128 << 20, 8);
+            opts.blocks = gravel::BlockOptions {
+                target_bytes: target << 10,
+                zstd_level: level,
+            };
+            let db = gravel::DB::open(opts).await?;
+            for chunk in rows.chunks(1024) {
+                let mut batch = WriteBatch::new();
+                for (k, v) in chunk {
+                    batch.set(k.clone(), 0, v.clone(), None);
+                }
+                db.update(batch).await?;
+            }
+            assert!(db.run_stats().await.is_empty());
+            let start = Instant::now();
+            db.flush().await?;
+            let ns = start.elapsed().as_nanos();
+            let stats = db.run_stats().await;
+            assert_eq!(stats.len(), 1);
+            let run = &stats[0];
+            for (k, v) in rows.iter().step_by(251) {
+                assert_eq!(db.get(k, 0).await?.as_ref(), Some(v));
+            }
+            println!(
+                "{target},{level},{trial},4096,{count},{ns},{},{}",
+                run.file_bytes, run.group_bytes
+            );
+        }
+        policies.rotate_left(1);
+    }
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let quick = std::env::args().any(|a| a == "--quick" || a == "--test");
+    if std::env::args().any(|s| s == "--flush-sweep") {
+        return flush_sweep(quick).await;
+    }
     println!(
         "value_bytes,case,width,trial,engine,keys,file_bytes,group_bytes,keys_s,p50_ns,p99_ns"
     );

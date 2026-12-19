@@ -1,6 +1,6 @@
 # Read benchmarks
 
-See [bottommost versus all offsets](residency.md) and
+See [Gravel and LMDB](lmdb.md), [bottommost versus all offsets](residency.md) and
 [tiered compaction, residency and a 1 GiB working set](tiers.md).
 
 Run from the repository root on an otherwise idle host.

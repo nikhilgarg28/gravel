@@ -75,6 +75,10 @@ impl DB {
             options.wal_fsync_interval_ms != Some(0),
             "zero WAL sync interval"
         );
+        ensure!(
+            !options.blocks.point_index || options.blocks.compression == crate::Compression::Raw,
+            "point indexes require raw blocks"
+        );
         ensure!(options.blocks.target_bytes > 0, "zero block target");
         ensure!(
             zstd::compression_level_range().contains(&options.blocks.zstd_level),
@@ -335,19 +339,29 @@ impl DB {
         self.get_hashed(key, crate::utils::hash(key), ordinal).await
     }
 
-    // A completed lookup (including a miss) needs no task, semaphore permit
-    // or file access. A busy lock or possible disk match uses the async path.
+    // Resolve memory, mapped row indexes and definitive misses without a
+    // task per point. Other candidates continue through the async path.
     pub(crate) fn try_resident(
         &self,
         key: &Bytes,
         hash: u64,
         ordinal: u64,
-    ) -> Option<Option<Bytes>> {
+    ) -> Option<GravelResult<Option<Bytes>>> {
         let view = self.0.view.try_read().ok()?;
         if let Some(v) = view.memory(key, hash, ordinal) {
-            return Some(v.into_data());
+            return Some(Ok(v.into_data()));
         }
-        view.runs.candidates(hash).next().is_none().then_some(None)
+        if let Some(result) = view.runs.single().and_then(|t| t.point(key, hash, ordinal)) {
+            return Some(result.map(|v| v.and_then(crate::Value::into_data)));
+        }
+        for run in view.runs.candidates(hash) {
+            match run.point(key, hash, ordinal)? {
+                Ok(Some(v)) => return Some(Ok(v.into_data())),
+                Ok(None) => continue,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok(None))
     }
 
     pub(crate) async fn get_hashed(
@@ -363,6 +377,9 @@ impl DB {
             }
             view.runs.clone()
         };
+        if let Some(result) = runs.single().and_then(|t| t.point(key, hash, ordinal)) {
+            return result.map(|v| v.and_then(crate::Value::into_data));
+        }
         for run in runs.candidates(hash) {
             if let Some(value) = run.lookup(key, hash, ordinal).await? {
                 return Ok(value.into_data());

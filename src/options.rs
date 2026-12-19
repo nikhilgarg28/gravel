@@ -67,6 +67,20 @@ pub struct BlockOptions {
     /// Zstandard compression level. Negative levels trade ratio for speed.
     pub zstd_level: i32,
     pub compression: Compression,
+    /// Build a per-row hash table for raw mmap point reads. Scans and
+    /// ordinary file reads retain the group index.
+    pub point_index: bool,
+}
+
+impl BlockOptions {
+    /// Favor random point hits over index size. Use with open_mmap.
+    pub fn indexed_raw() -> Self {
+        Self {
+            compression: Compression::Raw,
+            point_index: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for BlockOptions {
@@ -75,6 +89,7 @@ impl Default for BlockOptions {
             target_bytes: 16 << 10,
             zstd_level: 1,
             compression: Compression::Zstd,
+            point_index: false,
         }
     }
 }

@@ -125,6 +125,16 @@ impl Band {
 pub(crate) struct Runs(Vec<Arc<Band>>);
 
 impl Runs {
+    pub(crate) fn single(&self) -> Option<&DiskTable> {
+        let [band] = self.0.as_slice() else {
+            return None;
+        };
+        let [run] = band.tables.as_slice() else {
+            return None;
+        };
+        Some(run)
+    }
+
     pub(crate) fn tables(&self) -> impl Iterator<Item = &Arc<DiskTable>> {
         self.0.iter().flat_map(|b| b.tables.iter())
     }

@@ -69,7 +69,7 @@ cache.close().await?;
   group, so even a small value can keep it alive after eviction or close.
   Budget separately for these handles, in-flight requests, cache metadata
   (including 112 bytes of offsets per group) and the OS page cache.
-  Uncached reads copy the selected value out of scratch space.
+  Uncached positional reads copy the selected value out of scratch space.
 - **Retention.** Setting `cache_limits` authorizes permanent FIFO eviction
   on open and publication. Gravel removes whole oldest runs, including live
   values. A run larger than the byte budget can evict the entire shard.
@@ -95,20 +95,100 @@ cache.close().await?;
   to force the portable path. Frames of 16 MiB or larger use positional
   reads. WALs, builds and metadata use Tokio file I/O.
 
+## Shard channels and local reads
+
+`db.shard(id)?` returns a borrowed endpoint. All endpoints for one owner
+share its bounded queue and its flush and close barriers. You can start
+several lookups before waiting for replies. A wrong-shard key fails before
+enqueueing. Dropping a reply does not cancel work already accepted.
+
+```rust
+# use gravel::{DBOptions, ShardOptions, ShardedDB};
+# use bytes::Bytes;
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+# let dir = tempfile::tempdir()?;
+# let opts = ShardOptions::new(DBOptions::new(dir.path().into(), 4, 65536, 8), 2);
+# let db = ShardedDB::open(opts).await?;
+let key = Bytes::from("document");
+let client = db.shard(db.shard_for(&key))?;
+let (tx, rx) = tokio::sync::oneshot::channel();
+client.send_get(key.clone(), 0, tx).await?;
+let header = rx.await??;
+
+// Only the final result crosses back to the client.
+let first_chunk = client.read_on_owner(async move |reader| {
+    if reader.get(&key, 0).await?.is_none() {
+        return Ok(None);
+    }
+    reader.get(&key, 1).await
+}).await?;
+# db.close().await?;
+# Ok(())
+# }
+```
+
+Owner callbacks can read or scan one shard. Each lookup sees its own
+view. Keep callbacks short. Do not block, call maintenance or enqueue
+nested work on the same worker. This can deadlock a full queue or a
+maintenance barrier. Prefer `get_many` for independent cross-shard keys.
+
 ## Blocks and compression
 
 For new runs and compaction outputs, `DBOptions::blocks` defaults to
-`BlockOptions { target_bytes: 16 << 10, zstd_level: 1 }`. Each group
+`BlockOptions { target_bytes: 16 << 10, zstd_level: 1, ..Default::default() }`. Each group
 holds up to 28 rows and at most the target number of encoded bytes before
 compression, including keys and row metadata. One larger row occupies a
 group by itself. Each builder reuses its Zstandard context and buffers.
 Smaller targets reduce decoding per random hit and create more groups,
 increasing index memory. Negative Zstandard levels favor encoding speed.
 
-Set `target_bytes` to `usize::MAX` and `zstd_level` to 3 to restore the
-original write policy. Existing v2 runs remain readable with either
-policy. Reopening leaves them unchanged until compaction rewrites them.
+`blocks.compression` chooses the encoding for new files.
+
+- `Compression::Zstd` (default) keeps writing v2 blocks.
+- `Compression::Adaptive` tries Zstandard and keeps it when it saves at
+  least one eighth of the encoded bytes. Otherwise the block stays raw.
+  This decision covers the whole group, which may contain both repetitive
+  and high-entropy rows.
+- `Compression::Raw` skips compression. Both new policies write v3 runs
+  with a codec byte covered by each block's checksum. Older binaries
+  reject these runs on open.
+
+With `Zstd`, set `target_bytes` to `usize::MAX` and `zstd_level` to 3 to restore the
+original write policy. Existing v2 runs remain readable under all
+policies. Reopening leaves them unchanged until compaction rewrites them.
 See the [LMDB comparison](benches/lmdb.md) for measurements.
+
+## Memory-mapped reads
+
+Use `DB::open_mmap` or `ShardedDB::open_mmap` for read-only mappings
+of immutable data files. Both entry points are **unsafe**. Ensure no
+other code or process can modify or truncate those files until the last
+read and returned slice are gone, even after closing the database.
+Gravel creates new files and unlinks old ones during compaction.
+The directory lock only coordinates cooperating writers.
+
+```rust
+# use gravel::{Compression, DBOptions, ShardOptions, ShardedDB};
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+let dir = tempfile::tempdir()?;
+let mut storage = DBOptions::new(dir.path().into(), 4, 8 << 20, 8);
+storage.blocks.compression = Compression::Adaptive;
+let options = ShardOptions::new(storage, 4);
+// SAFETY: this private directory is used exclusively by Gravel.
+let cache = unsafe { ShardedDB::open_mmap(options).await? };
+cache.close().await?;
+# Ok(())
+# }
+```
+
+Raw hits return `Bytes` slices that own the mapping. Even one small
+slice can delay reclamation of an entire retired run. Compressed hits
+share the decoded group and still pay for decompression. Both paths
+check block checksums and row structure. Cold page faults may stall
+the caller or the shard owner. Paged index reads still use the selected
+I/O backend. WALs and publication retain their usual I/O paths.
 
 ## Read path and maintenance
 
@@ -276,7 +356,8 @@ assert_eq!(reopened.get(&"book".into(), 42).await?, Some("page".into()));
 **Experimental format.** v2 manifests remain readable. The first tiered
 replacement upgrades the manifest to v3 because file IDs no longer imply
 visibility order. Older binaries reject v3. Back up before upgrading.
-The WAL and immutable file formats remain v2. Older runs without a
+The WAL remains v2. Immutable runs may be v2 or v3 independently
+of the manifest version. Older runs without a
 decoded length are readable but excluded from automatic merges. A
 successful manual compaction rewrites them with the new metadata.
 There is no migration from the original prototype. Keep partitions fixed.

@@ -1261,6 +1261,11 @@ impl PartitionIndexFooter {
 }
 
 impl DiskTable {
+    pub(crate) fn prefetch(&self, hash: u64, ordinal: u64) {
+        let part = utils::partition_from_hash(hash, self.num_partitions);
+        self.l0_efs[part as usize].prefetch(combine(hash, ordinal));
+    }
+
     pub(crate) async fn lookup(
         &self,
         key: &Bytes,

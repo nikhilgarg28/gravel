@@ -1,5 +1,18 @@
 use xxhash_rust::xxh3::xxh3_64;
 
+#[inline]
+pub fn prefetch<T>(value: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is baseline on x86-64 and this reference points into
+    // a live allocation. No pointer is retained after issuing the hint.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(value).cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = value;
+}
+
 pub fn hash(key: &[u8]) -> u64 {
     xxh3_64(key)
 }

@@ -342,12 +342,21 @@ impl DB {
         key: &Bytes,
         hash: u64,
         ordinal: u64,
+        hints: bool,
     ) -> Option<Option<Bytes>> {
         let view = self.0.view.try_read().ok()?;
         if let Some(v) = view.memory(key, hash, ordinal) {
             return Some(v.into_data());
         }
-        view.runs.candidates(hash).next().is_none().then_some(None)
+        match view.runs.candidates(hash).next() {
+            Some(table) => {
+                if hints {
+                    table.prefetch(hash, ordinal);
+                }
+                None
+            }
+            None => Some(None),
+        }
     }
 
     pub(crate) async fn get_hashed(

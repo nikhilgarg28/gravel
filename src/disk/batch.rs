@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 pub(crate) const WIDTH: usize = 32;
 
 tokio::task_local! {
-    static PENDING: RefCell<Vec<Job>>;
+    static PENDING: (RefCell<Vec<Job>>,bool);
 }
 
 struct Probe {
@@ -35,7 +35,7 @@ pub(super) fn enqueue(
 ) -> Option<oneshot::Receiver<Option<Value>>> {
     PENDING
         .try_with(|pending| {
-            let mut jobs = pending.borrow_mut();
+            let mut jobs = pending.0.borrow_mut();
             let id = (table.incarnation, group.l2_offset);
             let (reply, rx) = oneshot::channel();
             let probe = Probe {
@@ -46,6 +46,17 @@ pub(super) fn enqueue(
             if let Some(job) = jobs.iter_mut().find(|job| job.id == id) {
                 job.probes.push(probe);
             } else {
+                // Issue the data hint while later points still have
+                // their Elias–Fano and fingerprint probes ahead.
+                if pending.1 {
+                    if let Some(start) = table
+                        .mapped
+                        .as_ref()
+                        .and_then(|map| map.get(group.l2_offset as usize))
+                    {
+                        crate::utils::prefetch(start);
+                    }
+                }
                 jobs.push(Job {
                     id,
                     frame: Frame::new(table, group),
@@ -154,9 +165,12 @@ enum Step<T> {
     Read(Vec<Job>),
 }
 
-pub(crate) async fn drive<T>(reads: impl Future<Output = GravelResult<T>>) -> GravelResult<T> {
+pub(crate) async fn drive<T>(
+    reads: impl Future<Output = GravelResult<T>>,
+    hints: bool,
+) -> GravelResult<T> {
     PENDING
-        .scope(RefCell::new(Vec::new()), async move {
+        .scope((RefCell::new(Vec::new()), hints), async move {
             let mut reads = std::pin::pin!(reads);
             loop {
                 // Poll the window up to its next data reads. If it is waiting
@@ -166,10 +180,10 @@ pub(crate) async fn drive<T>(reads: impl Future<Output = GravelResult<T>>) -> Gr
                         return Poll::Ready(Step::Finished(done));
                     }
                     PENDING.with(|pending| {
-                        if pending.borrow().is_empty() {
+                        if pending.0.borrow().is_empty() {
                             Poll::Pending
                         } else {
-                            Poll::Ready(Step::Read(pending.take()))
+                            Poll::Ready(Step::Read(pending.0.take()))
                         }
                     })
                 })
@@ -208,7 +222,9 @@ mod tests {
         db.flush().await.unwrap();
         metrics::take();
         let reads = (0..WIDTH).map(|i| db.get(&key, (i % 28) as u64));
-        let got = drive(futures::future::try_join_all(reads)).await.unwrap();
+        let got = drive(futures::future::try_join_all(reads), true)
+            .await
+            .unwrap();
         assert_eq!(metrics::take().reads, 1);
         for (i, value) in got.into_iter().enumerate() {
             assert_eq!(value.unwrap(), ((i % 28) as u64).to_le_bytes().as_slice());

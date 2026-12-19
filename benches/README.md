@@ -1,6 +1,7 @@
 # Read benchmarks
 
-See [automatic groups against v5 RawRows and LMDB](compact.md),
+See [mapped fingerprints, offsets and LMDB](fingerprints.md),
+[automatic groups against v5 RawRows and LMDB](compact.md),
 [RawRows and Hybrid point-read profiles](hybrid.md),
 [adaptive encodings and 8 vs 16 files](columns.md),
 [ordered owner batches against LMDB](window.md), [four-file routing and columnar metadata](linked.md),

@@ -5,16 +5,17 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 lookup, or scan a range of ordinals within one key.
 
 For point reads and ordinal scans together, see [ordered raw mmap](#ordered-raw-mmap),
+[mapped fingerprints against LMDB](benches/fingerprints.md),
 the [automatic layout benchmark against v5 and LMDB](benches/compact.md)
 and the [read path comparison](benches/ordered.md).
 For small random reads without scans, see [point-only mmap](#point-only-mmap)
 and its [footprint and LMDB measurements](benches/buckets.md).
 
 By default, immutable tables group records by key hash, key and ordinal. A compact
-Elias–Fano index locates groups. Gravel keeps four-byte
-group offsets for one bottommost run per shard. All other runs can
-reject candidates before reading the data block
-using up to 28 fingerprints per 64-byte group. With fingerprints, scans check the
+Elias–Fano index locates groups. Each shard's deepest, oldest run uses
+file-backed fingerprints on ordered mmap reads and four-byte group
+offsets on ordinary file reads. Other runs retain full fingerprints.
+Each 64-byte group holds up to 28 fingerprints. With fingerprints, scans check the
 high byte first, then the full fingerprints for ranges of up to 16
 ordinals. Comparisons use SSE2 on x86-64 and a scalar loop elsewhere.
 
@@ -43,6 +44,9 @@ cache.update(write).await?;
 let values = cache.get_many(&[("doc".into(), 1), ("absent".into(), 0)]).await?;
 assert_eq!(values, vec![Some("excerpt".into()), None]);
 assert_eq!(cache.scan(&"doc".into(), 0, 1, None).await?.len(), 2);
+// Optional destructive cleanup across the entire cache.
+let stats = cache.trim_to_size(512 << 20).await?;
+assert!(stats.after_bytes <= 512 << 20);
 cache.close().await?;
 # Ok(())
 # }
@@ -82,8 +86,7 @@ cache.close().await?;
   on open and publication. Gravel removes whole oldest runs, including live
   values. A run larger than the byte budget can evict the entire shard.
   WALs, temporary builds and files pinned by readers require additional
-  space. Without limits all records are retained until overwritten, expired
-  or deleted. Settings apply per shard, including the memtable threshold.
+  space. Without limits only an explicit trim can evict live data. Settings apply per shard, including the memtable threshold.
 - **Sizing.** Unused shards allocate no database files. Each initialized
   shard has its own directory, lock, manifest and WAL. Each immutable run
   has its own data and index file pair, even on the same worker. Each
@@ -102,6 +105,32 @@ cache.close().await?;
   to `IoBackend::IoUring` to require ring setup or `IoBackend::Positional`
   to force the portable path. Frames of 16 MiB or larger use positional
   reads. WALs, builds and metadata use Tokio file I/O.
+
+## Trimming a disposable cache
+
+`db.trim_to_size(max_bytes).await?` flushes pending writes and permanently
+removes whole runs. On `ShardedDB` the target applies **across all shards**.
+Owners pause for the snapshot and eviction. On a single `DB`, writes can
+continue during maintenance. Either way, later writes can exceed the target.
+A zero target clears the published cache. A large run may take the result
+well below the budget, even to zero.
+
+`TrimStats` reports `before_bytes` after the flush, `after_bytes` and
+`retired_runs`. Both sizes sum the lengths of live data and index files.
+Allow extra space for the flush itself, WALs, manifests, filesystem
+allocation and temporary files. Returned slices can pin unlinked files.
+Publishing the new manifest precedes unlinking. Each shard commits
+independently, so a failure can leave a partially trimmed database.
+
+Only the oldest visible run of each shard is eligible at each step.
+This keeps an old value from resurfacing when a newer run contains its
+tombstone or replacement. With `cache_limits`, successful point reads
+(including owner batches) refresh one timestamp per run. Across eligible
+runs Gravel evicts the least recently used first. Scans do not refresh
+timestamps. Untouched runs and reopened databases start with data-file
+modification times. Without `cache_limits`, explicit trimming uses these
+file times alone. Automatic per-shard limits still use FIFO. A single
+shard always retires an oldest prefix.
 
 ## Shard channels and local reads
 
@@ -138,7 +167,7 @@ let first_chunk = client.read_on_owner(async move |reader| {
 
 Within a callback, `reader.get_many(&points).await?` accepts a slice of
 `(Bytes, u64)` pairs for that shard. It returns results in input order
-and preserves duplicates. For full-index ordered mmap runs, each window
+and preserves duplicates. For ordered mmap runs with resident or mapped fingerprints, each window
 of up to 32 probes shares a view and stages matching rows before reading
 them. On x86-64 the reader prefetches the candidate row, offset pair or
 column headers. A tag
@@ -192,7 +221,7 @@ for the effects of compression level and block size.
 ## Memory-mapped reads
 
 Use `DB::open_mmap` or `ShardedDB::open_mmap` for read-only mappings
-of immutable data files. Both entry points are **unsafe**. Ensure no
+of immutable data and index files. Both entry points are **unsafe**. Ensure no
 other code or process can modify or truncate those files until the last
 read and returned slice are gone, even after closing the database.
 Gravel creates new files and unlinks old ones during compaction.
@@ -266,7 +295,7 @@ store.close().await?;
 # }
 ```
 
-A mapped v5 or v7 run with full fingerprints uses the exact Elias–Fano
+A mapped v5 or v7 run with resident or mapped fingerprints uses the exact Elias–Fano
 predecessor. After a 16-bit tag match it reads the candidate row,
 checks that row's CRC, key and ordinal, and returns a shared slice.
 A fixed stride gives the row address directly for equal-size records.
@@ -277,10 +306,9 @@ or another point read. Those point reads bypass the decoded block cache.
 
 Scans and compaction verify the entire frame CRC and parse each row. Ordinary
 file reads and runs with paged or offsets-only indexes also use the
-whole-frame path. The default bottommost policy therefore skips the
-direct lookup on a shard's only run. Select `Full` to enable it on
-every v5 or v7 run. The [measurement report](benches/ordered.md) covers the
-RAM cost and the effect on scans.
+whole-frame path. The default bottommost policy maps the checked
+index on v5–v7 mmap runs. Direct point and batched lookups work even
+when a shard has only one run. See the [mapped index comparison](benches/fingerprints.md).
 
 This write option only changes newly published runs. Ordinal databases
 can mix v2, v3, v5, v6 and v7 runs. To rewrite existing ordinal runs, use
@@ -310,7 +338,7 @@ decoding earlier lanes.
   row offsets are separate integer columns. This avoids a second payload
   address but repeats keys across ordinals.
 
-Full-index mmap hits check the metadata CRC, verify the candidate key
+Mapped reads with resident or file-backed fingerprints check the metadata CRC, verify the candidate key
 and value checksum and compare the complete key and ordinal. Hashing,
 comparing and verifying payloads still cost time proportional to bytes
 touched. A scan, merge or ordinary file read verifies the entire frame.
@@ -422,7 +450,7 @@ the key across up to eight adjacent runs of the same filter size. A single
 aligned cache line contains the relevant words. False positives go through
 the normal index and full-key checks. These filters cover keys, including
 tombstones, across all their ordinals. In a candidate run without a
-mapped point table, Elias–Fano locates the group and full or paged
+mapped point table, Elias–Fano locates the group and full, mapped or paged
 fingerprints can reject it before a data read. Older v2 files without filters always
 participate. Set `link_runs = false` to keep these filters out of RAM on
 reopen. New files still include them. The [benchmarks](benches/README.md)
@@ -503,18 +531,22 @@ sets. The input byte ceiling limits automatic merge work. Peak RAM depends on th
 
 ## Index residency
 
-In the ordinal layout, the default `IndexResidency::Bottommost` keeps only group offsets for
-**one run per nonempty shard**. Gravel selects the highest numbered level
-and, within that level, the oldest run in manifest order. Every other
-run retains full fingerprints. An empty shard has no index. A single
-run qualifies even at level zero. A FIFO cache with only level-zero runs
-therefore keeps offsets for its oldest run.
+The default `IndexResidency::Bottommost` selects **one run per nonempty
+shard** at the highest numbered level, breaking ties by oldest manifest
+position. Other runs retain full fingerprints. For a single run this
+applies even at level zero. On `open_mmap`, ordered v5–v7 runs selected
+this way report `ResidentIndex::Mapped`. Older formats and ordinary file
+reads use offsets for that run.
 
-Gravel chooses the run on open and updates it as flushes, promotions and
-FIFO evictions publish new snapshots. A promotion can pass an oversized
-older file, in which case Gravel reloads the older file's fingerprints
-from its checked index. FIFO retirement can extract offsets directly
-from resident groups. Existing readers keep their previous view.
+Gravel validates the index at open. Mapped fingerprints occupy file-backed,
+reclaimable pages. They can still consume RAM when hot. The heap retains
+partition boundaries, Elias–Fano and any Bloom filter. During lookup Gravel
+reads a 64-byte descriptor and, except at partition ends, the next group's
+data offset to recover the frame boundary. This can touch another cache line.
+There is no per-row pointer table or on-disk format change.
+
+Gravel revisits the choice on reopen, promotion, flush and eviction.
+Readers of older snapshots keep their existing views.
 
 Set `DBOptions::index_residency` on open to override this choice without
 rewriting any run. For example, `IndexResidency::Offsets { min_level: 0 }`
@@ -524,12 +556,12 @@ keep the Elias–Fano directory resident and honor `link_runs`.
 
 | Mode | What stays resident | Cost of a point probe after Bloom filtering |
 | --- | --- | --- |
-| `Bottommost` (default) | Offsets in one run, full groups elsewhere | Exact predecessor in the bottom run, fingerprint filtering elsewhere |
+| `Bottommost` (default) | Partition boundaries or offsets in one run, full groups elsewhere | Ordered mmap reads probe mapped fingerprints and jump to the matching lane. Other bottom runs use offsets |
 | `Full` | 64-byte fingerprint groups | Fingerprint matches proceed to data |
 | `Offsets { min_level }` | Four-byte data offsets plus partition boundaries | Exact predecessor, then a data lookup even on many misses |
 | `Paged { min_level }` | Page checksums and boundary metadata | Exact predecessor, then a checksummed index read of up to 4 KiB before fingerprint filtering |
 
-Offsets work well for dense point hits. For sparse ordinals, an existing
+Offsets skip fingerprint filtering and require a whole-frame check on v7 hits. For sparse ordinals, an existing
 key passes the Bloom filter even when an ordinal is absent. Paged mode can
 reject such probes before decompression. Pages use positional I/O or the
 selected Linux ring and may be served by the OS cache. A scan or merge

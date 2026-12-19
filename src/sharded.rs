@@ -521,12 +521,30 @@ async fn serve(
 
 async fn read_many(shards: &[Option<Rc<DB>>], work: Vec<Point>) -> GravelResult<Matches> {
     let mut out = Vec::with_capacity(work.len());
-    for p in work {
-        let value = match &shards[p.slot] {
-            Some(db) => db.get_hashed(&p.key, p.hash, p.ordinal).await?,
-            None => None,
-        };
-        out.push((p.index, value));
+    // Keep the fast path allocation-free for resident lookups. Bound
+    // outstanding disk probes independently of the caller's batch width.
+    for window in work.chunks(crate::disk::batch::WIDTH) {
+        let mut misses = Vec::new();
+        for p in window {
+            let Some(db) = &shards[p.slot] else {
+                out.push((p.index, None));
+                continue;
+            };
+            if let Some(value) = db.try_resident(&p.key, p.hash, p.ordinal) {
+                out.push((p.index, value));
+            } else {
+                misses.push(async move {
+                    let value = db.get_hashed(&p.key, p.hash, p.ordinal).await?;
+                    Ok::<_, GravelError>((p.index, value))
+                });
+            }
+        }
+        if misses.len() == 1 {
+            out.push(misses.pop().unwrap().await?);
+        } else if !misses.is_empty() {
+            let reads = futures::future::try_join_all(misses);
+            out.extend(crate::disk::batch::drive(reads).await?);
+        }
         if out.len() % 64 == 0 {
             clockworker::yield_maybe().await;
         }

@@ -25,7 +25,8 @@ impl Default for Compaction {
 /// Explicit thresholds include all runs at or above the named level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IndexResidency {
-    /// Only the oldest run at the deepest level uses offsets. All others
+    /// Map the deepest, oldest run’s fingerprints for ordered mmap reads.
+    /// Other backends use offsets for that run. Remaining runs
     /// retain fingerprints. Evaluated on open and at each publication.
     #[default]
     Bottommost,
@@ -57,7 +58,7 @@ pub enum Compression {
     Raw,
     /// Ordered v7 groups. Automatically pack ordinary KV rows, share
     /// repeated keys when worthwhile, or retain full row metadata.
-    /// Full fingerprints and open_mmap enable direct lane reads.
+    /// With open_mmap, full or mapped fingerprints enable direct lane reads.
     #[default]
     RawRows,
     // Keep the old writer for controlled tests only. v5 is always readable.

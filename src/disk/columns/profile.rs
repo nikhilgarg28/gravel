@@ -42,9 +42,11 @@ impl Fixture {
         for _ in 0..count {
             let (size, layout) = encoder.write(&mut out, entries, offset).await.unwrap();
             let mut g = Group {
-                l2_offset: offset,
-                count_and_layout: entries.len() as u8,
-                frame_bytes: [0; 3],
+                header: GroupHeader {
+                    l2_offset: offset,
+                    count_and_layout: entries.len() as u8,
+                    frame_bytes: [0; 3],
+                },
                 fps: [0; 28],
             };
             offset += size as u32;

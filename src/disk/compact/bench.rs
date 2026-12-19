@@ -100,7 +100,7 @@ async fn compare() -> Result<()> {
         }
         for (policy, residency) in [
             ("full", IndexResidency::Full),
-            ("bottom", IndexResidency::Bottommost),
+            ("bottom", IndexResidency::Offsets { min_level: 0 }),
         ] {
             let mut dbs = Vec::new();
             for (name, opts, update, flush, compact) in &mut built {

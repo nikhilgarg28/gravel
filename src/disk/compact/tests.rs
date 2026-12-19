@@ -15,9 +15,11 @@ fn entry(i: u8, len: usize) -> Entry {
 
 fn group(n: usize) -> Group {
     Group {
-        l2_offset: 0,
-        count_and_layout: n as u8,
-        frame_bytes: [0; 3],
+        header: GroupHeader {
+            l2_offset: 0,
+            count_and_layout: n as u8,
+            frame_bytes: [0; 3],
+        },
         fps: [0; 28],
     }
 }
@@ -173,6 +175,7 @@ async fn mixed_v5_and_v7_repack_all_layouts() -> anyhow::Result<()> {
     for policy in [
         IndexResidency::Full,
         IndexResidency::Bottommost,
+        IndexResidency::Offsets { min_level: 0 },
         IndexResidency::Paged { min_level: 0 },
     ] {
         opts.index_residency = policy;
@@ -219,6 +222,7 @@ async fn checked_frames_and_indexes_reject_damage() -> anyhow::Result<()> {
     for policy in [
         IndexResidency::Full,
         IndexResidency::Bottommost,
+        IndexResidency::Offsets { min_level: 0 },
         IndexResidency::Paged { min_level: 0 },
     ] {
         opts.index_residency = policy;
@@ -266,5 +270,59 @@ fn exact_offset_limit_and_rejected_split_leave_valid_output() -> anyhow::Result<
     }
     assert_eq!(encode(&mut out, &list, 0)?, None);
     assert!(out.is_empty());
+    Ok(())
+}
+
+/// Isolate checksum and row selection from EF, paging, owner scheduling and I/O.
+#[test]
+#[ignore = "release CPU and streaming reference"]
+fn frame_costs() -> anyhow::Result<()> {
+    use std::{hint::black_box, time::Instant};
+    let items: Vec<_> = (0..28).map(|i| entry(i, 64)).collect();
+    let mut data = Vec::new();
+    let wire = encode(&mut data, &items, 0)?.unwrap();
+    let mut frame = Vec::from((data.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&crc32fast::hash(&data).to_le_bytes());
+    frame.extend_from_slice(&data);
+    let map = Bytes::from(frame);
+    let mut g = group(28);
+    install(&mut g, wire, map.len() as u64)?;
+    let stream = vec![0x5a_u8; 384 << 20];
+    for trial in 0..9 {
+        let now = Instant::now();
+        black_box(xxhash_rust::xxh3::xxh3_64(black_box(&stream)));
+        let rate = stream.len() as f64 / now.elapsed().as_nanos() as f64;
+        let mut times = [0.; 4];
+        for i in 0..4 {
+            let mode = (trial + i) % 4;
+            let now = Instant::now();
+            const N: usize = 200000;
+            for j in 0..N {
+                let lane = black_box(j % 28);
+                let k = black_box(&items[lane].0);
+                let frame = black_box(&map);
+                match mode {
+                    0 => {
+                        black_box(payload(frame)?);
+                    }
+                    1 | 2 => {
+                        let body = if mode == 1 {
+                            &frame[8..]
+                        } else {
+                            payload(frame)?
+                        };
+                        black_box(decode(body, Some(frame), 28, 0, |key, _| {
+                            (key == k.as_ref()).then_some(())
+                        })?);
+                    }
+                    _ => {
+                        black_box(get(frame, black_box(&g), 1 << (2 * lane), k, 0)?);
+                    }
+                }
+            }
+            times[mode] = now.elapsed().as_nanos() as f64 / N as f64;
+        }
+        println!("trial={trial} stream_GB_s={rate:.2} crc_scan_both_lane_ns={times:?}");
+    }
     Ok(())
 }

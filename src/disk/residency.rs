@@ -10,11 +10,58 @@ const GROUP_BYTES: usize = 64;
 
 pub(super) enum Index {
     Full(Vec<Vec<Group>>),
+    Mapped(Mapped),
     Offsets(Vec<Offsets>),
     Paged {
         file: Arc<std::fs::File>,
         parts: Vec<Vec<Page>>,
     },
+}
+
+pub(super) struct Mapped {
+    file: memmap2::Mmap,
+    parts: Vec<Part>,
+    version: u8,
+}
+
+struct Part {
+    start: u32,
+    // End of this partition’s last data frame (also across empty partitions).
+    end: u64,
+}
+
+impl Mapped {
+    #[inline]
+    pub(super) fn group(&self, part: usize, i: usize, count: usize) -> anyhow::Result<Group> {
+        let part = &self.parts[part];
+        let pos = part.start as usize + i * GROUP_BYTES;
+        let raw = self.file.get(pos..).context("missing mapped index group")?;
+        let mut g = Group::read_sync(&mut Cursor::new(raw))?;
+        let end = if i + 1 == count {
+            part.end
+        } else {
+            let offset = raw
+                .get(GROUP_BYTES + 3..GROUP_BYTES + 7)
+                .context("missing mapped boundary")?;
+            u32::from_le_bytes(offset.try_into()?) as u64
+        };
+        prepare(&mut g, raw, end, self.version)?;
+        Ok(g)
+    }
+}
+
+// The initial walk validates every descriptor against its data boundaries.
+// Decode the same eight-byte address on demand for mapped fingerprints.
+#[inline]
+fn prepare(g: &mut Group, raw: &[u8], end: u64, version: u8) -> anyhow::Result<()> {
+    ensure!(g.count() != 0, "invalid group size");
+    g.frame_bytes = frame_size(g.l2_offset, end)?;
+    match version {
+        5 => rows::set_layout(g, raw[0], end)?,
+        7 => compact::install(g, raw[..3].try_into()?, end)?,
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(super) struct Offsets {
@@ -47,12 +94,26 @@ impl Index {
         file: Arc<std::fs::File>,
         footers: &[PartitionIndexFooter],
         data_len: u64,
-        policy: IndexResidency,
+        (policy, deepest): (IndexResidency, Option<u8>),
         level: u8,
         version: u8,
+        mmap: bool,
     ) -> anyhow::Result<(Self, u64)> {
+        let bottom = policy == IndexResidency::Bottommost && deepest.is_none_or(|d| level > d);
         let mut index = match policy {
-            IndexResidency::Offsets { min_level } if level >= min_level => {
+            IndexResidency::Bottommost if bottom && mmap && matches!(version, 5..=7) => {
+                // SAFETY: open_mmap requires that published run files remain
+                // immutable for the lifetime of all reader snapshots.
+                let file = unsafe { memmap2::Mmap::map(&*file)? };
+                Self::Mapped(Mapped {
+                    file,
+                    parts: Vec::with_capacity(footers.len()),
+                    version,
+                })
+            }
+            _ if bottom
+                || matches!(policy,IndexResidency::Offsets{min_level} if level>=min_level) =>
+            {
                 Self::Offsets(Vec::with_capacity(footers.len()))
             }
             IndexResidency::Paged { min_level } if level >= min_level => Self::Paged {
@@ -66,6 +127,7 @@ impl Index {
         let mut buffer = [0; PAGE_GROUPS * GROUP_BYTES];
         for footer in footers.iter().rev() {
             let count = footer.num_groups as usize;
+            let part_end = end;
             let mut groups = Vec::new();
             let mut pages = Vec::new();
             let mut offsets = Offsets {
@@ -76,6 +138,7 @@ impl Index {
             };
             match &index {
                 Self::Full(_) => groups.reserve_exact(count),
+                Self::Mapped(_) => {}
                 Self::Offsets(_) => offsets.positions.reserve_exact(count),
                 Self::Paged { .. } => pages.reserve_exact(count.div_ceil(PAGE_GROUPS)),
             }
@@ -92,14 +155,8 @@ impl Index {
                 }
                 for bytes in raw.chunks_exact(GROUP_BYTES).rev() {
                     let mut group = Group::read_sync(&mut Cursor::new(bytes))?;
-                    ensure!((1..=28).contains(&group.count()), "invalid group size");
+                    prepare(&mut group, bytes, end, version)?;
                     rows += u64::from(group.count());
-                    group.frame_bytes = frame_size(group.l2_offset, end)?;
-                    if version == 7 {
-                        compact::install(&mut group, bytes[..3].try_into()?, end)?;
-                    } else if version == 5 && matches!(index, Self::Full(_)) {
-                        rows::set_layout(&mut group, bytes[0], end)?;
-                    }
                     end = group.l2_offset.into();
                     match &index {
                         Self::Full(_) => groups.push(group),
@@ -116,11 +173,15 @@ impl Index {
                             }
                             offsets.positions.push(group.l2_offset);
                         }
-                        Self::Paged { .. } => {}
+                        Self::Paged { .. } | Self::Mapped(_) => {}
                     }
                 }
             }
             match &mut index {
+                Self::Mapped(index) => index.parts.push(Part {
+                    start: footer.offset,
+                    end: part_end,
+                }),
                 Self::Full(parts) => {
                     groups.reverse();
                     parts.push(groups);
@@ -139,6 +200,7 @@ impl Index {
         ensure!(end == 0, "invalid first block offset");
         match &mut index {
             Self::Full(parts) => parts.reverse(),
+            Self::Mapped(index) => index.parts.reverse(),
             Self::Offsets(parts) => parts.reverse(),
             Self::Paged { parts, .. } => parts.reverse(),
         }
@@ -177,6 +239,7 @@ impl Index {
     pub fn mode(&self) -> crate::ResidentIndex {
         match self {
             Self::Full(_) => crate::ResidentIndex::Full,
+            Self::Mapped(_) => crate::ResidentIndex::Mapped,
             Self::Offsets(_) => crate::ResidentIndex::Offsets,
             Self::Paged { .. } => crate::ResidentIndex::Paged,
         }
@@ -191,6 +254,7 @@ impl Index {
         }
         match self {
             Self::Full(parts) => bytes(parts),
+            Self::Mapped(index) => index.parts.capacity() * size_of::<Part>(),
             Self::Offsets(parts) => {
                 parts.capacity() * size_of::<Offsets>()
                     + parts
@@ -211,21 +275,24 @@ impl Index {
     ) -> anyhow::Result<Cow<'a, Group>> {
         let (mut group, end) = match self {
             Self::Full(parts) => return Ok(Cow::Borrowed(&parts[part][i])),
+            Self::Mapped(index) => return Ok(Cow::Owned(index.group(part, i, count)?)),
             Self::Offsets(parts) => {
                 let offsets = &parts[part];
                 let next = offsets.positions.get(i + 1);
                 (
                     Group {
-                        l2_offset: offsets.positions[i],
-                        count_and_layout: if !offsets.counts.is_empty() {
-                            offsets.counts[i]
-                        } else if next.is_some() {
-                            28
-                        } else {
-                            offsets.last_count
+                        header: GroupHeader {
+                            frame_bytes: [0; 3],
+                            l2_offset: offsets.positions[i],
+                            count_and_layout: if !offsets.counts.is_empty() {
+                                offsets.counts[i]
+                            } else if next.is_some() {
+                                28
+                            } else {
+                                offsets.last_count
+                            },
                         },
                         fps: [0; 28],
-                        frame_bytes: [0; 3],
                     },
                     next.map_or(offsets.end, |&n| n.into()),
                 )

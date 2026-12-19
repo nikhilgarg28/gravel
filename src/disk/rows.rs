@@ -67,12 +67,12 @@ pub(super) fn set_layout(g: &mut Group, uniform: u8, end: u64) -> anyhow::Result
     Ok(())
 }
 
-fn layout(group: &Group) -> usize {
+fn layout(group: &GroupHeader) -> usize {
     let [a, b, c] = group.frame_bytes;
     u32::from_le_bytes([a, b, c, 0]) as usize
 }
 
-pub(super) fn frame_len(group: &Group) -> usize {
+pub(super) fn frame_len(group: &GroupHeader) -> usize {
     let info = layout(group);
     if info < VARIABLE {
         12 + info * usize::from(group.count())
@@ -142,41 +142,43 @@ pub(super) fn decode<T>(
     Ok(result)
 }
 
-/// Borrows the group and its backing mapping from an immutable run.
+/// Borrows the data mapping and owns a copy of the group address.
 #[derive(Clone, Copy)]
 pub(crate) struct Probe<'a> {
     map: &'a Bytes,
-    group: &'a Group,
+    group: GroupHeader,
     lanes: u64,
     columns: bool,
 }
 
-pub(super) fn probe<'a>(
+pub(super) fn probe<'a, 'g>(
     map: &'a Bytes,
     ef: &EF,
-    groups: &'a [Group],
+    group: impl FnOnce(usize) -> anyhow::Result<std::borrow::Cow<'g, Group>>,
     hash: u64,
     ordinal: u64,
     columns: bool,
-) -> Option<Probe<'a>> {
+) -> anyhow::Result<Option<Probe<'a>>> {
     #[cfg(feature = "bench-metrics")]
     crate::metrics::record(|m| m.runs += 1);
     let end = ef.upper_bound_exact(combine(hash, ordinal));
-    let i = end.checked_sub(1)?;
+    let Some(i) = end.checked_sub(1) else {
+        return Ok(None);
+    };
     #[cfg(feature = "bench-metrics")]
     crate::metrics::record(|m| m.groups += 1);
-    let g = &groups[i];
+    let g = group(i)?;
     let lanes = g.matching_lanes::<0xffff>(utils::fingerprint(hash, ordinal));
     #[cfg(feature = "bench-metrics")]
     if lanes != 0 {
         crate::metrics::record(|m| m.reads += 1);
     }
-    (lanes != 0).then_some(Probe {
+    Ok((lanes != 0).then_some(Probe {
         map,
-        group: g,
+        group: g.header,
         lanes,
         columns,
-    })
+    }))
 }
 
 impl Probe<'_> {
@@ -187,7 +189,7 @@ impl Probe<'_> {
         #[cfg(target_arch = "x86_64")]
         {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            let info = layout(self.group);
+            let info = layout(&self.group);
             let lane = self.lanes.trailing_zeros() as usize / 2;
             let start = self.group.l2_offset as usize;
             let hint = |pos| {
@@ -198,9 +200,9 @@ impl Probe<'_> {
                 }
             };
             if matches!(self.group.layout(), Layout::Fixed | Layout::Variable) {
-                hint(compact::hint(self.group, lane));
+                hint(compact::hint(&self.group, lane));
                 if self.group.layout() == Layout::Variable {
-                    compact::predict(self.group, lane, hint);
+                    compact::predict(&self.group, lane, hint);
                 }
             } else if self.columns || self.group.layout() == Layout::Columns {
                 // A 28-row checksum column alone typically occupies 112
@@ -242,7 +244,7 @@ impl Probe<'_> {
     pub(crate) fn read(self, key: &Bytes, ordinal: u64) -> anyhow::Result<Option<Value>> {
         let Self {
             map,
-            group: g,
+            group: ref g,
             mut lanes,
             columns,
         } = self;
@@ -284,7 +286,7 @@ impl Probe<'_> {
 pub(super) fn selected<'a>(map: &'a Bytes, group: &'a Group, lanes: u64) -> Probe<'a> {
     Probe {
         map,
-        group,
+        group: group.header,
         lanes,
         columns: false,
     }

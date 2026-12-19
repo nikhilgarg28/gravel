@@ -124,7 +124,7 @@ pub(super) enum Layout {
     Columns = 96,
 }
 
-impl Group {
+impl GroupHeader {
     #[inline]
     pub(super) fn layout(&self) -> Layout {
         match self.count_and_layout >> 5 {
@@ -176,12 +176,12 @@ pub(super) fn install(g: &mut Group, wire: [u8; 3], end: u64) -> anyhow::Result<
 }
 
 #[inline]
-fn size(g: &Group) -> usize {
+fn size(g: &GroupHeader) -> usize {
     let [_, lo, hi] = g.frame_bytes;
     u16::from_le_bytes([lo, hi]) as usize
 }
 
-pub(super) fn frame_len(g: &Group) -> usize {
+pub(super) fn frame_len(g: &GroupHeader) -> usize {
     match g.layout() {
         Layout::Rows => rows::frame_len(g),
         Layout::Fixed => HEADER + size(g) * g.count() as usize,
@@ -194,7 +194,7 @@ pub(super) fn frame_len(g: &Group) -> usize {
 }
 
 #[inline]
-pub(super) fn hint(g: &Group, i: usize) -> usize {
+pub(super) fn hint(g: &GroupHeader, i: usize) -> usize {
     g.l2_offset as usize
         + HEADER
         + i * if g.layout() == Layout::Fixed {
@@ -209,7 +209,7 @@ pub(super) fn hint(g: &Group, i: usize) -> usize {
 /// lines. Never interpret the predicted location as a row boundary.
 #[inline]
 #[cfg(target_arch = "x86_64")]
-pub(super) fn predict(g: &Group, i: usize, hint: impl Fn(usize)) {
+pub(super) fn predict(g: &GroupHeader, i: usize, hint: impl Fn(usize)) {
     let n = usize::from(g.count());
     let directory = 2 * (n + 1);
     let bytes = size(g) - directory;
@@ -244,7 +244,7 @@ fn bounds(data: &[u8], stride: usize, i: usize) -> anyhow::Result<(usize, usize)
 
 pub(super) fn get(
     map: &Bytes,
-    g: &Group,
+    g: &GroupHeader,
     mut lanes: u64,
     key: &Bytes,
     ord: u64,

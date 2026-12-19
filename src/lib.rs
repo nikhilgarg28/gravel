@@ -33,6 +33,8 @@ pub enum ResidentIndex {
     /// Direct hash buckets. No other resident lookup structure.
     Buckets,
     Full,
+    /// Fingerprint groups are file-backed and reclaimable by the OS.
+    Mapped,
     Offsets,
     Paged,
 }
@@ -55,4 +57,13 @@ pub struct RunStats {
     /// share of any interleaved filter. Excludes page cache and run handles.
     pub index_bytes: usize,
     pub index: ResidentIndex,
+}
+
+/// Sizes of live immutable data and index files at the trim barrier.
+/// Excludes WALs, manifests, temporary files and unlinked files pinned by readers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TrimStats {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub retired_runs: usize,
 }

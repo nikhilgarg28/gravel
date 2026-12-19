@@ -116,7 +116,6 @@ fn parse<T>(
 pub(super) fn decode<T>(
     payload: &[u8],
     map: Option<&Bytes>,
-    base: u32,
     count: usize,
     select: impl Fn(&[u8], u64) -> Option<T>,
 ) -> anyhow::Result<Vec<(T, Value)>> {
@@ -129,9 +128,13 @@ pub(super) fn decode<T>(
         let (start, end) = bounds(data, stride, lane)?;
         ensure!(start == next, "noncontiguous ordered rows");
         let row = data.get(start..end).context("invalid ordered row")?;
-        if let Some(item) = parse(row, map, base, lane, &select)? {
+        // Frame::decode has already verified the entire payload, including
+        // all row checksums and offsets. Only direct hits need the row CRC.
+        let mut fields = row.get(4..).context("short ordered row")?;
+        if let Some(item) = parse_one(&mut fields, map, &select)? {
             result.push(item);
         }
+        ensure!(fields.is_empty(), "extra ordered row data");
         next = end;
     }
     ensure!(next == data.len(), "extra ordered frame data");

@@ -4,6 +4,8 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 64-bit ordinal to a byte value. Use ordinal zero for a plain key-value
 lookup, or scan a range of ordinals within one key.
 
+For point reads and ordinal scans together, see [ordered raw mmap](#ordered-raw-mmap)
+and the [read path comparison](benches/ordered.md).
 For small random reads without scans, see [point-only mmap](#point-only-mmap)
 and its [footprint and LMDB measurements](benches/buckets.md).
 
@@ -154,9 +156,12 @@ increasing index memory. Negative Zstandard levels favor encoding speed.
   least one eighth of the encoded bytes. Otherwise the block stays raw.
   This decision covers the whole group, which may contain both repetitive
   and high-entropy rows.
-- `Compression::Raw` skips compression. Both new policies write v3 runs
+- `Compression::Raw` skips compression. Adaptive and raw write v3 runs
   with a codec byte covered by each block's checksum. Older binaries
   reject these runs on open.
+- `Compression::RawRows` writes v5 ordinal runs. It skips compression,
+  adds a CRC to each row and preserves the frame checksum. The target
+  counts encoded rows, excluding frame and directory overhead.
 
 With `Zstd`, set `target_bytes` to `usize::MAX` and `zstd_level` to 3 to restore the
 original write policy. Existing v2 runs remain readable under all
@@ -195,6 +200,48 @@ share the decoded group and still pay for decompression. The group
 path checks block checksums and row structure. Cold page faults may stall
 the caller or the shard owner. Paged index reads still use the selected
 I/O backend. WALs and publication retain their usual I/O paths.
+
+### Ordered raw mmap
+
+Use this option for point lookups and scans of `(key, ordinal)` records.
+It preserves the cross-run key filters, Elias–Fano directory and aligned
+fingerprint groups. No separate row hash table is needed.
+
+```rust,no_run
+use gravel::{Compression, DBOptions, IndexResidency, ShardOptions, ShardedDB};
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+let mut db = DBOptions::new("ordered-cache".into(), 4, 8 << 20, 64);
+db.blocks.compression = Compression::RawRows;
+db.index_residency = IndexResidency::Full;
+db.link_runs = true;
+// SAFETY: the caller controls the directory and prevents mutation or
+// truncation of mapped files until all returned slices have been dropped.
+let store = unsafe { ShardedDB::open_mmap(ShardOptions::new(db, 4)).await? };
+store.close().await?;
+# Ok(())
+# }
+```
+
+A mapped v5 run with full fingerprints uses the exact Elias–Fano
+predecessor. After a 16-bit tag match it reads the candidate row,
+checks that row's CRC, key and ordinal, and returns a shared slice.
+A fixed stride gives the row address directly for equal-size records.
+Other groups keep a small offset directory in the mapped data.
+Unrelated damage in a group may surface later during a scan, compaction
+or another point read. Those point reads bypass the decoded block cache.
+
+Scans and compaction verify the entire frame CRC and parse each row. Ordinary
+file reads and runs with paged or offsets-only indexes also use the
+whole-frame path. The default bottommost policy therefore skips the
+direct lookup on a shard's only run. Select `Full` to enable it on
+every v5 run. The [measurement report](benches/ordered.md) covers the
+RAM cost and the effect on scans.
+
+This write option only changes newly published runs. Ordinal databases
+can mix v2, v3 and v5 runs. To rewrite existing ordinal runs, use
+`compact()` where retention allows it. Older readers reject v5.
+The key-only v4 layout below still requires a separate directory.
 
 ### Point-only mmap
 
@@ -469,7 +516,7 @@ runs. Older versions reject them. Both layouts use the v2 WAL.
 For the ordinal layout, v2 manifests remain readable. The first tiered
 replacement upgrades the manifest to v3 because file IDs no longer imply
 visibility order. Older binaries reject v3. Back up before upgrading.
-The WAL remains v2. Immutable runs may be v2 or v3 independently
+The WAL remains v2. Ordinal runs may be v2, v3 or v5 independently
 of the manifest version. Older runs without a decoded length are readable
 but excluded from automatic merges. A
 successful manual compaction rewrites them with the new metadata.

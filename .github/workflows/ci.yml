@@ -48,6 +48,7 @@ jobs:
           cargo bench --locked --features bench-lmdb --bench small -- --quick --indexed
           cargo bench --locked --features bench-lmdb --bench small -- --quick --indexed --filters
           cargo bench --locked --features bench-lmdb --bench small -- --quick --writes
+          cargo bench --locked --features bench-lmdb --bench small -- --quick --fingerprints
           cargo bench --locked --features bench-lmdb --bench small -- --quick --buckets --mixed
           cargo bench --locked --features bench-lmdb --bench small -- --quick --buckets --filters
           cargo bench --locked --features bench-lmdb --bench small -- --quick --rows --four --local

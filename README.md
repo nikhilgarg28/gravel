@@ -286,8 +286,12 @@ Full-index mmap hits check the metadata CRC, verify the candidate key
 and value checksum and compare the complete key and ordinal. Hashing,
 comparing and verifying payloads still cost time proportional to bytes
 touched. A scan, merge or ordinary file read verifies the entire frame.
-These formats add no per-record resident table. They affect newly
-published runs only. Older binaries reject v6, so back up before opting
+For ordinary KV groups with zero ordinals, no expiry or tombstones,
+a constant one-byte key length and packed u32 checksums, Hybrid recognizes
+the encoding automatically and only uses the general decoder for offsets.
+The [point-read profile](benches/hybrid.md) compares this with RawRows
+and a restricted prototype. These formats add no per-record resident
+table. They affect newly published runs only. Older binaries reject v6, so back up before opting
 in. The v4 point-only store remains separate. See the
 [read, write and tier measurements](benches/columns.md) before choosing
 a format.

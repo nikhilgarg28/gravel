@@ -1,5 +1,8 @@
 # Adaptive columns and level width
 
+See the [follow-up profile](hybrid.md) for the short CRC and Hybrid
+reader changes. The measurements below predate those optimizations.
+
 For a read-first cache I would keep direct rows and an eight-file
 promotion threshold. Adaptive columns saved 15–17% of file bytes on
 the tested fixtures at the same index size. Direct rows led in every

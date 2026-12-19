@@ -4,8 +4,9 @@ Gravel is an experimental Rust key-value store. It maps a byte key and a
 64-bit ordinal to a byte value. Use ordinal zero for a plain key-value
 lookup, or scan a range of ordinals within one key.
 
-For point reads and ordinal scans together, see [ordered raw mmap](#ordered-raw-mmap)
-and the [read path comparison](benches/ordered.md).
+For point reads and ordinal scans together, see [ordered raw mmap](#ordered-raw-mmap),
+the [read path comparison](benches/ordered.md) and
+[owner batches against LMDB](benches/window.md).
 For small random reads without scans, see [point-only mmap](#point-only-mmap)
 and its [footprint and LMDB measurements](benches/buckets.md).
 

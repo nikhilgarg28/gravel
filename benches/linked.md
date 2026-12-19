@@ -6,6 +6,13 @@ resident index is small, is it worth putting searchable metadata together
 in the data file? The linked and columnar formats live only in the
 [benchmark](linked.rs). They do not change the database format.
 
+The main benefit of linking was memory savings on repeated versions.
+With half of each file shared, a linked index plus a small union filter
+used 39% less RAM per physical row than Full. It retained 95% of Full's
+absent-key throughput. With disjoint keys this combination saved only
+4% of RAM. The simpler column of tags and offsets is worth evaluating
+for the bottommost run, where keeping RAM low matters most.
+
 ## Finding an individual record in four files
 
 Build a sorted union of the four sources by full `(key hash, ordinal)`
@@ -69,6 +76,9 @@ The synthetic data omits production framing and expiry fields.
   The matching lane already identifies the row. It has no use for a
   second copy of the same searchable tags on a point hit.
 - **Linked** uses the four-file directory above and the same row data.
+- **Union** adds one blocked Bloom filter to Linked, using four bits per
+  distinct key and three bit positions within a 64-bit word. It can
+  reject absent keys before EF. It carries no file information.
 - **Offsets** retains only source group offsets alongside EF and Bloom.
   It searches row keys directly and checks the selected row's CRC.
   This is an optimistic linear-search control. Production offsets-only
@@ -81,7 +91,7 @@ The synthetic data omits production framing and expiry fields.
   A persistent version would also need integrity protection for these
   tags before trusting negatives.
 
-All except Linked use four interleaved blocked Bloom words and one EF
+Full, Offsets, Columns and Scalar use four interleaved blocked Bloom words and one EF
 per file. Each file models one partition. Unlike the DB benchmarks,
 these are warm lookup kernels over in-memory byte arrays. They return
 borrowed slices and omit the WAL, owner, memtables, mmap faults and
@@ -98,6 +108,54 @@ The checksum and mask are verified outside the timer. One fixture
 has 28 distinct keys per group, the other has 28 ordinals of one
 key. Results measure processing a candidate group, excluding result
 materialization and cross-file merging.
+
+## Measurements
+
+[Raw point trials](linked.csv) and [raw group scans](linked-scans.csv).
+Medians on the same Xeon VM as the [LMDB comparison](window.md).
+The rates below apply only to the isolated lookup code. Index bytes
+are per **physical** record, so repeated versions count separately.
+
+| Key sets | Layout | Index B/record | Hits/s | Absent key/s | Missing ordinal/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| disjoint | Full | 4.141 | 994,087 | 18,466,468 | 4,700,425 |
+| disjoint | Linked | 3.474 | 917,878 | 5,171,672 | 6,488,312 |
+| disjoint | Union | 3.974 | 1,073,657 | 15,085,326 | 7,070,845 |
+| disjoint | Offsets | 1.998 | 844,919 | 9,699,933 | 954,818 |
+| disjoint | Scalar | 1.998 | 1,086,810 | 19,544,158 | 2,202,896 |
+| disjoint | Columns | 1.998 | 872,808 | 13,391,619 | 1,785,610 |
+| overlap | Full | 4.141 | 1,073,638 | 23,161,926 | 3,462,383 |
+| overlap | Linked | 2.225 | 1,125,577 | 5,997,506 | 6,343,653 |
+| overlap | Union | 2.538 | 1,158,747 | 21,910,795 | 6,716,414 |
+| overlap | Offsets | 1.998 | 936,618 | 11,833,607 | 651,938 |
+| overlap | Scalar | 1.998 | 1,228,033 | 21,318,302 | 1,425,386 |
+| overlap | Columns | 1.998 | 1,012,864 | 16,022,966 | 1,436,621 |
+
+The [initial five-layout trials](linked-pilot.csv) at `8837666` preceded
+the Union experiment. Linked reached 1.12M versus 1.05M Full hits/s
+on disjoint data then, and trailed Full on the repeat above. There is
+no consistent point-hit winner. In both passes removing the filter
+made absent-key checks several times slower. A missing ordinal for an
+existing key is different. The per-file key filters pass every version
+and the single linked EF probe helps.
+
+In both passes the scalar tag column beat the linear Offsets control
+on successful reads. Explicit SIMD did not beat the scalar loop.
+The column costs about two extra data bytes per row. These are warm
+results. Compared with resident tags, even a tag mismatch requires
+access to data once the Bloom check passes.
+
+For group scans, each rate is groups processed per second including CRC.
+
+| Key distribution | Row checks | Data column | Resident tags |
+| --- | ---: | ---: | ---: |
+| 28 keys | 814,622 | 806,687 | 842,403 |
+| One key | 839,202 | 691,370 | 706,500 |
+
+When every ordinal has the same key, all 28 key tags match. Screening
+them again adds work without eliminating any candidates. The single-key
+case favored the row loop. With many keys the small rate differences
+are within the noise of this experiment.
 
 ## Reproduction
 

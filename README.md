@@ -73,8 +73,8 @@ cache.close().await?;
   block. Results
   preserve order, duplicates and misses but can reflect different
   versions. A `WriteBatch` must
-  target one logical shard. Check `shard_for` to partition independent
-  writes. Cross-shard batches fail before any write. Scan endpoints are
+  target one logical shard. Cross-shard `update` calls fail before any
+  write. Use `put_many` for independent writes. Scan endpoints are
   inclusive and limits apply after deletion and expiry checks.
 - **Hot data.** `decoded_cache_bytes` defaults to zero. Set a per-worker
   budget to keep validated groups in a FIFO. Ordinary v7 file reads
@@ -164,6 +164,61 @@ timestamps. Untouched runs and reopened databases start with data-file
 modification times. Without `cache_limits`, explicit trimming uses these
 file times alone. Automatic per-shard limits still use FIFO. A single
 shard always retires an oldest prefix.
+
+## Batch consistency and conditional writes
+
+| Operation | Scope | Guarantee |
+|---|---|---|
+| `ShardedDB::put_many` | Any plain keys | One independent atomic write per participating shard |
+| `Table::update` | One shard | One atomic WAL batch, including ordinal writes, TTLs and deletes |
+| `get_many` | Independent lookups | Results in input order, possibly from different versions |
+| `get_many_consistent` | One shard | One view and one expiry time, preserving order, duplicates and misses |
+| `compare_and_swap` / `compare_and_swap_at` | One plain key / one ordinal | Compare visible bytes and conditionally replace or delete |
+
+```rust
+# use gravel::{DBOptions, ShardOptions, ShardedDB};
+# use bytes::Bytes;
+# #[tokio::main]
+# async fn main() -> anyhow::Result<()> {
+# let dir = tempfile::tempdir()?;
+# let mut opts = ShardOptions::new(DBOptions::new(dir.path().into(), 4, 65536, 8), 2);
+# opts.shards = 8;
+# let db = ShardedDB::open(opts).await?;
+db.put_many([("a".into(), "one".into()), ("b".into(), "two".into())]).await?;
+let key = Bytes::from("a");
+let changed = db.compare_and_swap(key.clone(), Some("one".into()), Some("new".into())).await?;
+assert!(changed);
+let rows = db.get_many_consistent(&[(key.clone(), 0), (key, 1)]).await?;
+assert_eq!(rows, [Some("new".into()), None]);
+# db.close().await?;
+# Ok(())
+# }
+```
+
+`put_many` groups by logical shard, preserves input order within each
+group (last duplicate wins), and waits for every group. On error,
+`PutManyError::failures` maps each failed shard ID to its error. Other
+groups succeeded. Use `shard_for` to associate keys with failures.
+Cancellation can leave only some groups submitted. Check the outcome
+before retrying after cancellation or I/O errors. There is no rollback
+across shards.
+
+On `DB` and `ShardedDB`, CAS compares bytes under the shard writer lock.
+An expected `None` matches absent, deleted or expired entries. An empty
+value is distinct from absence. A replacement of `None` deletes the entry,
+and a new value has no expiry. A mismatch returns `Ok(false)` without
+logging a write. Errors propagate. Include a generation in the value if a
+change away and back must be detected. Normal WAL sync settings apply.
+CAS may hold up other writers during a disk read. Replacing an expiring
+record also excludes new readers during the WAL append.
+
+`DB`, `ShardedDB` and owner-local `ShardReader` expose `get_many_consistent`.
+Use `shard_for` to check placement. A mixed-shard request on `ShardedDB`
+returns `CrossShardBatch`, even on a single worker. The read copies
+in-memory handles under one read lock and pins the immutable runs before
+releasing the lock for disk I/O. Large batches can delay writes during
+capture and keep retired files alive until completion. A snapshot covers
+only that call. Separate reads and writes do not form a transaction.
 
 ## Shard channels and local reads
 

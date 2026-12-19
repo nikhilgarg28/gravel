@@ -4,7 +4,7 @@ use crate::links::Runs;
 use crate::manifest::ManifestData;
 use crate::memtable::{Memtable, Wal};
 use crate::options::DBOptions;
-use crate::table::{Table, TableId, WriteBatch};
+use crate::table::{Table, TableId, Value, WriteBatch};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use std::collections::{BTreeMap, VecDeque};
@@ -39,6 +39,11 @@ struct Inner {
     builder: Mutex<()>,
     view: RwLock<View>,
     _lock: DirectoryLock,
+}
+
+pub(crate) enum Condition {
+    Always,
+    Matches(Option<Bytes>),
 }
 
 struct Writer {
@@ -365,13 +370,20 @@ impl DB {
     #[inline]
     fn materialize(&self, run: &DiskTable, value: crate::Value) -> Option<Bytes> {
         let data = value.into_data();
-        if self.0.track_hits && data.is_some() {
+        if data.is_some() {
+            self.track_hit(run);
+        }
+        data
+    }
+
+    #[inline]
+    fn track_hit(&self, run: &DiskTable) {
+        if self.0.track_hits {
             run.last_use.store(
                 crate::disk::timestamp(std::time::SystemTime::now()),
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        data
     }
 
     // Resolve memory, mapped row indexes and definitive misses without a
@@ -475,6 +487,71 @@ impl DB {
             }
         }
         Ok(None)
+    }
+
+    // Resolve against exactly the runs captured with the memtables.
+    // Return markers too: a hidden row still stops the search.
+    async fn lookup_pinned<'a>(
+        runs: &'a Runs,
+        key: &Bytes,
+        hash: u64,
+        ordinal: u64,
+    ) -> GravelResult<Option<(&'a DiskTable, Value)>> {
+        for run in runs.candidates(hash) {
+            if let Some(value) = run.lookup(key, hash, ordinal).await? {
+                return Ok(Some((run, value)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read one shard at one instant, including TTLs. Preserves input
+    /// order, duplicates and misses. No read lock is held over disk I/O.
+    pub async fn get_many_consistent(
+        &self,
+        points: &[(Bytes, u64)],
+    ) -> GravelResult<Vec<Option<Bytes>>> {
+        if self.0.point_only && points.iter().any(|p| p.1 != 0) {
+            return Err(GravelError::PointOnly);
+        }
+        let mut out = Vec::with_capacity(points.len());
+        let mut missing = Vec::new();
+        let (runs, now) = {
+            let view = self.0.view.read().await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            for (index, (key, ord)) in points.iter().enumerate() {
+                let hash = crate::utils::hash(key);
+                match view.memory(key, hash, *ord) {
+                    Some(v) => out.push(v.into_data_at(now)),
+                    None => {
+                        out.push(None);
+                        missing.push((index, hash));
+                    }
+                }
+            }
+            (view.runs.clone(), now)
+        };
+        // Keep one snapshot across every I/O window. Share block reads
+        // without holding up writers while the disk is busy.
+        for window in missing.chunks(crate::disk::batch::WIDTH) {
+            let reads = window.iter().map(|&(index, hash)| {
+                let (key, ord) = &points[index];
+                Self::lookup_pinned(&runs, key, hash, *ord)
+            });
+            let rows = crate::disk::batch::drive(futures::future::try_join_all(reads)).await?;
+            for (&(index, _), row) in window.iter().zip(rows) {
+                if let Some((run, v)) = row {
+                    out[index] = v.into_data_at(now);
+                    if out[index].is_some() {
+                        self.track_hit(run);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Both endpoints are inclusive. Resolve shadowing before applying the limit.
@@ -785,20 +862,76 @@ impl Table for DB {
         if batch.is_empty() {
             return Ok(());
         }
-        for (key, ordinal, value) in batch.entries() {
-            if self.0.point_only && *ordinal != 0 {
-                return Err(GravelError::PointOnly);
-            }
-            if key.len() > u16::MAX as usize || value.size() > u32::MAX as u64 {
-                return Err(anyhow::anyhow!("entry exceeds table format limits").into());
-            }
-        }
+        self.commit(batch, Condition::Always).await.map(|_| ())
+    }
+}
+
+impl DB {
+    /// Replace a plain key if its value equals expected. None means
+    /// absence for expected and deletion for replacement.
+    pub async fn compare_and_swap(
+        &self,
+        key: Bytes,
+        expected: Option<Bytes>,
+        replacement: Option<Bytes>,
+    ) -> GravelResult<bool> {
+        self.compare_and_swap_at(key, 0, expected, replacement)
+            .await
+    }
+
+    /// Compare a single (key, ordinal) under the same writer lock as
+    /// update. A mismatch returns false without appending a WAL frame.
+    pub async fn compare_and_swap_at(
+        &self,
+        key: Bytes,
+        ordinal: u64,
+        expected: Option<Bytes>,
+        replacement: Option<Bytes>,
+    ) -> GravelResult<bool> {
+        self.commit(
+            WriteBatch::replacement(key, ordinal, replacement),
+            Condition::Matches(expected),
+        )
+        .await
+    }
+
+    pub(crate) async fn commit(&self, batch: WriteBatch, guard: Condition) -> GravelResult<bool> {
+        batch.validate(self.0.point_only)?;
         let db = self.0.clone();
         // Once submitted, a caller dropping its future cannot strand a partial
         // WAL append or a half-applied rotation in a still-live database.
         tokio::spawn(async move {
             let mut writer = db.writer.lock().await;
             writer.check()?;
+            // The writer serializes all view changes. Only expiring
+            // records can change visibility while the WAL is in flight.
+            let mut fenced = None;
+            if let Condition::Matches(expected) = guard {
+                let (key, ordinal, _) = &batch.entries()[0];
+                let hash = crate::utils::hash(key);
+                let (memory, runs) = {
+                    let view = db.view.read().await;
+                    (view.memory(key, hash, *ordinal), view.runs.clone())
+                };
+                let current = match memory {
+                    Some(v) => Some(v),
+                    None => Self::lookup_pinned(&runs, key, hash, *ordinal)
+                        .await?
+                        .map(|(_, v)| v),
+                };
+                if matches!(
+                    current,
+                    Some(Value::Data {
+                        expiry: Some(_),
+                        ..
+                    })
+                ) {
+                    fenced = Some(db.view.write().await);
+                }
+                if current.and_then(Value::into_data) != expected {
+                    return Ok(false);
+                }
+            }
             let opts = &writer.manifest.options;
             if writer.pending.len() + 1 >= opts.max_memtables {
                 return Err(GravelError::WritesThrottled {
@@ -811,7 +944,13 @@ impl Table for DB {
             writer.wal_bytes += bytes;
             // The WAL has consumed the batch. Transfer ownership without
             // promoting unique Bytes buffers to shared allocations.
-            db.view.write().await.active.apply(batch.into_entries());
+            {
+                let mut view = match fenced {
+                    Some(view) => view,
+                    None => db.view.write().await,
+                };
+                view.active.apply(batch.into_entries());
+            }
             if writer.wal_bytes >= threshold {
                 let result = writer.seal(&db.view).await;
                 writer.record(result)?;
@@ -824,7 +963,7 @@ impl Table for DB {
                     }));
                 }
             }
-            Ok(())
+            Ok(true)
         })
         .await
         .map_err(anyhow::Error::from)?

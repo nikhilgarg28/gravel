@@ -117,6 +117,23 @@ impl ShardReader<'_> {
         }
     }
 
+    /// Capture one shard view and one expiry time for all points.
+    pub async fn get_many_consistent(
+        &self,
+        points: &[(Bytes, u64)],
+    ) -> GravelResult<Vec<Option<Bytes>>> {
+        for (k, o) in points {
+            if self.point_only && *o != 0 {
+                return Err(GravelError::PointOnly);
+            }
+            checked_hash(k, self.shard, self.count)?;
+        }
+        match self.db {
+            Some(db) => db.get_many_consistent(points).await,
+            None => Ok(vec![None; points.len()]),
+        }
+    }
+
     /// Resolve independent points in input order, including duplicates.
     /// Mapped ordered runs overlap row fetches within bounded windows.
     /// As with repeated get calls, there is no batch snapshot guarantee.

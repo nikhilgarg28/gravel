@@ -1,5 +1,6 @@
 //! Stable key placement over a configurable set of single-owner threads.
 use crate::IoBackend;
+use crate::db::Condition;
 use crate::{DB, DBOptions, GravelError, GravelResult, Table, TableId, WriteBatch, utils};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -11,6 +12,8 @@ use std::thread;
 use tokio::fs;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+mod batches;
+pub use batches::PutManyError;
 mod client;
 mod trim;
 mod wake;
@@ -95,7 +98,7 @@ enum Request {
     Many(Vec<Point>, Reply<Matches>),
     Get(Bytes, u64, u64, Reply<Option<Bytes>>),
     Scan(Bytes, u64, u64, Option<usize>, Reply<Vec<(u64, Bytes)>>),
-    Update(WriteBatch, Reply<()>),
+    Update(WriteBatch, Condition, Reply<bool>),
     Maintain { compact: bool, reply: Reply<()> },
 }
 
@@ -383,7 +386,9 @@ impl Table for ShardedDB {
         {
             return Err(GravelError::CrossShardBatch);
         }
-        self.call(shard, |tx| Request::Update(batch, tx)).await
+        self.call(shard, |tx| Request::Update(batch, Condition::Always, tx))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -535,10 +540,14 @@ async fn serve(
                             let _ = tx.send(Ok(vec![]));
                             continue;
                         }
-                        Request::Update(_, _) => match open_shard(config(shard), true).await {
+                        Request::Update(_, Condition::Matches(Some(_)), tx) => {
+                            let _ = tx.send(Ok(false));
+                            continue;
+                        }
+                        Request::Update(..) => match open_shard(config(shard), true).await {
                             Ok(db) => Rc::make_mut(&mut shards)[slot] = db,
                             Err(err) => {
-                                if let Request::Update(_, tx) = op {
+                                if let Request::Update(.., tx) = op {
                                     let _ = tx.send(Err(err.into()));
                                 }
                                 continue;
@@ -564,8 +573,8 @@ async fn serve(
                             Request::Scan(k, min, max, limit, tx) => {
                                 let _ = tx.send(db.scan(&k, min, max, limit).await);
                             }
-                            Request::Update(b, tx) => {
-                                let _ = tx.send(db.update(b).await);
+                            Request::Update(b, condition, tx) => {
+                                let _ = tx.send(db.commit(b, condition).await);
                             }
                             Request::Local(_)
                             | Request::Many(..)

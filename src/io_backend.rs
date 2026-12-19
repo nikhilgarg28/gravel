@@ -6,20 +6,26 @@ use anyhow::{Result, bail};
 pub enum IoBackend {
     /// Use io_uring if compiled and permitted by this host.
     Auto,
+    /// Dispatch positional reads to the worker's blocking pool.
     Positional,
+    /// Run positional reads and decompression on the owning worker.
+    /// Only for known resident workloads. A cold page stalls this worker.
+    /// Auto never selects this mode.
+    Inline,
     /// Fail startup if a worker cannot create its ring.
     IoUring,
 }
 
-#[cfg(all(target_os = "linux", feature = "io-uring"))]
 thread_local! {
-    static RING: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    // Each worker runs on a dedicated thread. Standalone DBs and the
+    // blocking pool always use positional reads.
+    static BACKEND: std::cell::Cell<IoBackend> = const {std::cell::Cell::new(IoBackend::Positional)};
 }
 
 impl IoBackend {
     pub(crate) fn run(self, work: impl Future<Output = Result<()>>) -> Result<()> {
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
-        if self != Self::Positional {
+        if matches!(self, Self::Auto | Self::IoUring) {
             // Probe first. On restricted hosts avoid constructing Tokio
             // resources before learning that the kernel refuses ring setup.
             let ring = tokio_uring::uring_builder().build(8).and_then(|probe| {
@@ -28,7 +34,7 @@ impl IoBackend {
             });
             match ring {
                 Ok(rt) => {
-                    RING.set(true);
+                    BACKEND.set(Self::IoUring);
                     return rt.block_on(work);
                 }
                 Err(err) if self == Self::IoUring => bail!("cannot initialize io_uring: {err}"),
@@ -37,6 +43,9 @@ impl IoBackend {
         }
         if self == Self::IoUring {
             bail!("io_uring requires Linux and the io-uring feature");
+        }
+        if self == Self::Inline {
+            BACKEND.set(Self::Inline);
         }
         tokio::runtime::Builder::new_current_thread()
             // Bound helper threads independently of the number of clients.
@@ -48,11 +57,7 @@ impl IoBackend {
     }
 
     pub(crate) fn current() -> Self {
-        #[cfg(all(target_os = "linux", feature = "io-uring"))]
-        if RING.get() {
-            return Self::IoUring;
-        }
-        Self::Positional
+        BACKEND.get()
     }
 }
 

@@ -907,6 +907,9 @@ impl DiskTable {
         crate::metrics::record(|m| m.reads += 1);
         let frame = Frame::new(self, group);
         let count = group.num_entries as usize;
+        if crate::IoBackend::current() == crate::IoBackend::Inline {
+            return frame.read(|bytes| decode(bytes, count, capacity, select));
+        }
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         if frame.size != 0 && crate::IoBackend::current() == crate::IoBackend::IoUring {
             let bytes = frame.ring().await?;

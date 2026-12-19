@@ -93,6 +93,14 @@ async fn dispatch(mut jobs: Vec<Job>) -> anyhow::Result<()> {
     #[cfg(feature = "bench-metrics")]
     crate::metrics::record(|m| m.reads += jobs.len() as u64);
 
+    if crate::IoBackend::current() == crate::IoBackend::Inline {
+        for job in jobs {
+            let rows = job.frame.read(|bytes| job.decode(bytes))?;
+            job.complete(rows);
+        }
+        return Ok(());
+    }
+
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     if crate::IoBackend::current() == crate::IoBackend::IoUring {
         use futures::{StreamExt, TryStreamExt};

@@ -11,7 +11,11 @@ use std::thread;
 use tokio::fs;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+mod client;
 mod wake;
+pub use client::{ShardClient, ShardReader};
+type LocalRead =
+    Box<dyn FnOnce(Option<Rc<DB>>) -> futures::future::LocalBoxFuture<'static, ()> + Send>;
 
 const FOREGROUND: u8 = 0;
 const BACKGROUND: u8 = 1;
@@ -84,6 +88,7 @@ struct Point {
 }
 type Matches = Vec<(usize, Option<Bytes>)>;
 enum Request {
+    Local(LocalRead),
     Stats(Reply<Vec<crate::RunStats>>),
     Many(Vec<Point>, Reply<Matches>),
     Get(Bytes, u64, u64, Reply<Option<Bytes>>),
@@ -103,6 +108,13 @@ pub struct ShardedDB {
     shards: usize,
     workers: Vec<Worker>,
     backends: Vec<IoBackend>,
+}
+
+fn shard_for_hash(hash: u64, count: usize) -> usize {
+    // Mix again so choosing a shard doesn't fix the bits used for the
+    // partition or the Bloom word within that shard.
+    let mixed = hash.wrapping_mul(0x9e3779b97f4a7c15);
+    ((mixed as u128 * count as u128) >> 64) as usize
 }
 
 impl ShardedDB {
@@ -200,14 +212,7 @@ impl ShardedDB {
     }
 
     pub fn shard_for(&self, key: &[u8]) -> usize {
-        self.shard_for_hash(utils::hash(key))
-    }
-
-    fn shard_for_hash(&self, hash: u64) -> usize {
-        // Mix again so choosing a shard doesn't fix the bits used for the
-        // partition or the Bloom word within that shard.
-        let mixed = hash.wrapping_mul(0x9e3779b97f4a7c15);
-        ((mixed as u128 * self.shards as u128) >> 64) as usize
+        shard_for_hash(utils::hash(key), self.shards)
     }
 
     async fn call<T>(
@@ -226,7 +231,7 @@ impl ShardedDB {
 
     pub async fn get(&self, key: &Bytes, ordinal: u64) -> GravelResult<Option<Bytes>> {
         let hash = utils::hash(key);
-        self.call(self.shard_for_hash(hash), |tx| {
+        self.call(shard_for_hash(hash, self.shards), |tx| {
             Request::Get(key.clone(), hash, ordinal, tx)
         })
         .await
@@ -241,7 +246,7 @@ impl ShardedDB {
             .collect();
         for (index, (key, ordinal)) in points.iter().enumerate() {
             let hash = utils::hash(key);
-            let shard = self.shard_for_hash(hash);
+            let shard = shard_for_hash(hash, self.shards);
             groups[shard % n].push(Point {
                 slot: shard / n,
                 index,
@@ -470,6 +475,17 @@ async fn serve(
                     continue;
                 }
                 let permit = permits.clone().acquire_owned().await?;
+                if let Request::Local(run) = op {
+                    let db = shards[slot].clone();
+                    drop(foreground.spawn(wake::local(
+                        async move {
+                            let _permit = permit;
+                            run(db).await;
+                        },
+                        remote.clone(),
+                    )));
+                    continue;
+                }
                 if let Request::Many(points, tx) = op {
                     let snapshot = shards.clone();
                     drop(foreground.spawn(wake::local(
@@ -500,7 +516,10 @@ async fn serve(
                                 continue;
                             }
                         },
-                        Request::Many(..) | Request::Get(..) | Request::Maintain { .. } => {
+                        Request::Local(_)
+                        | Request::Many(..)
+                        | Request::Get(..)
+                        | Request::Maintain { .. } => {
                             unreachable!()
                         }
                     }
@@ -519,7 +538,10 @@ async fn serve(
                             Request::Update(b, tx) => {
                                 let _ = tx.send(db.update(b).await);
                             }
-                            Request::Many(..) | Request::Get(..) | Request::Maintain { .. } => {
+                            Request::Local(_)
+                            | Request::Many(..)
+                            | Request::Get(..)
+                            | Request::Maintain { .. } => {
                                 unreachable!()
                             }
                         }

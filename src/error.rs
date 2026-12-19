@@ -4,6 +4,8 @@ pub type GravelResult<T> = std::result::Result<T, GravelError>;
 
 #[derive(Debug, Error)]
 pub enum GravelError {
+    #[error("key belongs to a different logical shard")]
+    WrongShard,
     #[error("an atomic batch must belong to one logical shard")]
     CrossShardBatch,
     #[error("writes throttled: maximum number of open memtables ({max_memtables:?}) reached")]

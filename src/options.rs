@@ -58,6 +58,10 @@ pub enum Compression {
     /// Scan-capable raw groups with a checksum per row (v5). A full
     /// fingerprint index plus open_mmap enables direct lane reads.
     RawRows,
+    /// Encode metadata, keys and values as separate columns (v6).
+    Columns,
+    /// Encode metadata as columns and keep each key beside its value (v6).
+    Hybrid,
 }
 
 /// Write policy for new immutable runs, including compaction outputs.

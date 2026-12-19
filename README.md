@@ -139,7 +139,8 @@ Within a callback, `reader.get_many(&points).await?` accepts a slice of
 `(Bytes, u64)` pairs for that shard. It returns results in input order
 and preserves duplicates. For full-index ordered mmap runs, each window
 of up to 32 probes shares a view and stages matching rows before reading
-them. On x86-64 the first row or its offset pair is prefetched. A tag
+them. On x86-64 the reader prefetches the candidate row, offset pair or
+column headers. A tag
 collision without a matching key or a different candidate layout falls
 back to ordinary reads for that window. There is no batch snapshot
 guarantee.
@@ -172,6 +173,10 @@ increasing index memory. Negative Zstandard levels favor encoding speed.
 - `Compression::RawRows` writes v5 ordinal runs. It skips compression,
   adds a CRC to each row and preserves the frame checksum. The target
   counts encoded rows, excluding frame and directory overhead.
+- `Compression::Columns` and `Compression::Hybrid` opt into v6
+  [column encoding](#column-encoding). They use the same row sizes as
+  RawRows for group boundaries and the compaction byte ceiling. The
+  final encoded size includes column headers and can differ.
 
 With `Zstd`, set `target_bytes` to `usize::MAX` and `zstd_level` to 3 to restore the
 original write policy. Existing v2 runs remain readable under all
@@ -249,9 +254,41 @@ every v5 run. The [measurement report](benches/ordered.md) covers the
 RAM cost and the effect on scans.
 
 This write option only changes newly published runs. Ordinal databases
-can mix v2, v3 and v5 runs. To rewrite existing ordinal runs, use
+can mix v2, v3, v5 and v6 runs. To rewrite existing ordinal runs, use
 `compact()` where retention allows it. Older readers reject v5.
 The key-only v4 layout below still requires a separate directory.
+
+### Column encoding
+
+To try the experimental v6 layout, replace `Compression::RawRows` in
+the ordered mmap example with `Compression::Columns` or
+`Compression::Hybrid`. Both keep the same 64-byte fingerprint groups,
+EF, Bloom filters and scan semantics. Each group contains up to 28 rows.
+
+Each integer column chooses the smallest supported representation by
+encoded bytes including its header. Ordinals, expiry, row kind, checksums
+and addressing fields use the same encoder. It compares bit packing
+(including full-width integers), a constant, an arithmetic progression,
+frame of reference (minimum plus packed differences), and a bitmap of
+nonzero positions plus their packed values. Sparse lookups use popcount
+on one word. Integer and byte-range access take constant time without
+decoding earlier lanes.
+
+- `Columns` stores keys separately from values. Each byte column can use
+  plain concatenation, one shared instance or a group-local dictionary.
+  Dictionary IDs and offsets use the integer encoder. The size comparison
+  charges both. Different records can reference the same mapped bytes.
+- `Hybrid` keeps each key next to its value. Key lengths and cumulative
+  row offsets are separate integer columns. This avoids a second payload
+  address but repeats keys across ordinals.
+
+Full-index mmap hits check the metadata CRC, verify the candidate key
+and value checksum and compare the complete key and ordinal. Hashing,
+comparing and verifying payloads still cost time proportional to bytes
+touched. A scan, merge or ordinary file read verifies the entire frame.
+These formats add no per-record resident table. They affect newly
+published runs only. Older binaries reject v6, so back up before opting
+in. The v4 point-only store remains separate.
 
 ### Point-only mmap
 
@@ -526,7 +563,7 @@ runs. Older versions reject them. Both layouts use the v2 WAL.
 For the ordinal layout, v2 manifests remain readable. The first tiered
 replacement upgrades the manifest to v3 because file IDs no longer imply
 visibility order. Older binaries reject v3. Back up before upgrading.
-The WAL remains v2. Ordinal runs may be v2, v3 or v5 independently
+The WAL remains v2. Ordinal runs may be v2, v3, v5 or v6 independently
 of the manifest version. Older runs without a decoded length are readable
 but excluded from automatic merges. A
 successful manual compaction rewrites them with the new metadata.

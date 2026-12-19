@@ -1264,13 +1264,7 @@ impl Frame {
         let data = payload(frame)?;
         if self.raw_rows {
             return Ok((
-                rows::decode(
-                    data,
-                    self.mapped.as_ref(),
-                    self.offset as u32,
-                    count,
-                    select,
-                )?,
+                rows::decode(data, self.mapped.as_ref(), count, select)?,
                 None,
             ));
         }

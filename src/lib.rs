@@ -15,8 +15,6 @@ mod memtable;
 #[cfg(feature = "bench-metrics")]
 pub mod metrics;
 mod options;
-#[cfg(feature = "phase-profile")]
-pub mod phases;
 mod sharded;
 mod table;
 mod utils;

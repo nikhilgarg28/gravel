@@ -119,29 +119,12 @@ async fn main() -> Result<()> {
                         let points = batch.to_vec();
                         let (ns, rows) = client
                             .read_on_owner(async move |reader| {
-                                #[cfg(feature = "phase-profile")]
-                                gravel::phases::take();
                                 let t = Instant::now();
                                 let mut rows = Vec::with_capacity(points.len());
                                 for k in &points {
                                     rows.push(reader.get(k, 0).await?);
-                                    #[cfg(feature = "phase-profile")]
-                                    gravel::phases::mark(9);
                                 }
-                                let ns = t.elapsed().as_nanos();
-                                #[cfg(feature = "phase-profile")]
-                                if trial > 0 && width == queries {
-                                    let sums = gravel::phases::take();
-                                    eprintln!(
-                                        "{size},{trial},{width},{ns},{}",
-                                        sums[1..]
-                                            .iter()
-                                            .map(|x| x.to_string())
-                                            .collect::<Vec<_>>()
-                                            .join(",")
-                                    );
-                                }
-                                Ok((ns, rows))
+                                Ok((t.elapsed().as_nanos(), rows))
                             })
                             .await?;
                         elapsed += if path == "owner_inner" {

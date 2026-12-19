@@ -1,5 +1,9 @@
 # Automatic groups, RawRows and LMDB
 
+> Historical comparison. The bottommost policy here used offsets. The harness
+> now selects offsets explicitly to reproduce these trials. See the
+> [current mmap comparison](fingerprints.md).
+
 Automatic selection is now the default for new ordinal runs. With
 the default bottommost residency policy, v7 beat the original v5
 RawRows in both passes for fixed and mixed values. Across the two

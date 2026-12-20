@@ -120,15 +120,13 @@ impl DiskTable {
         options: &crate::DBOptions,
         deepest_seen: Option<u8>,
     ) -> anyhow::Result<Self> {
-        Self::open_with_index(
-            id,
-            options.data_dir.clone(),
-            (options.index_residency, deepest_seen),
-            options.link_runs,
-            options.mmap,
-            options.point_only,
-        )
-        .await
+        let dir = options.data_dir.clone();
+        let policy = (options.index_residency, deepest_seen);
+        let (links, mmap) = (options.link_runs, options.mmap);
+        let table =
+            crate::IoBackend::opening(move || Self::read_index(id, dir, policy, links, mmap))
+                .await??;
+        table.check_layout(options.point_only)
     }
 
     pub(crate) async fn open_for_db(
@@ -240,20 +238,24 @@ impl DiskTable {
         let table =
             tokio::task::spawn_blocking(move || Self::read_index(id, dir, policy, link_runs, mmap))
                 .await??;
+        table.check_layout(point_only)
+    }
+
+    fn check_layout(self, point_only: bool) -> anyhow::Result<Self> {
         ensure!(
-            table.buckets.is_some() == point_only,
+            self.buckets.is_some() == point_only,
             "unexpected run layout"
         );
         #[cfg(feature = "bench-metrics")]
         {
-            crate::metrics::observe(id, |m| {
-                m.groups += table.l0_efs.iter().map(EF::len).sum::<usize>();
+            crate::metrics::observe(self.id, |m| {
+                m.groups += self.l0_efs.iter().map(EF::len).sum::<usize>();
             });
             crate::metrics::record(|m| {
-                m.index_bytes += table.stats().index_bytes;
+                m.index_bytes += self.stats().index_bytes;
             });
         }
-        Ok(table)
+        Ok(self)
     }
 
     fn read_index(

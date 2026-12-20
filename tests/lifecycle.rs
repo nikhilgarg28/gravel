@@ -154,3 +154,52 @@ async fn cold_batch_recovers_logs_and_runs_in_input_order() -> anyhow::Result<()
     assert_eq!(db.run_stats(4).await?.len(), 1);
     db.shutdown().await
 }
+
+#[tokio::test]
+async fn inline_recovery_repairs_only_the_short_tail_and_resumes_at_frame_end() -> anyhow::Result<()>
+{
+    use gravel::IoBackend;
+    use std::io::Write;
+
+    let dir = TempDir::new()?;
+    let mut opts = options(&dir);
+    opts.io = IoBackend::Positional;
+    let db = ShardedDB::open(opts.clone()).await?;
+    let k = key(&db, 0);
+    let first = Bytes::from_static(b"first");
+    let next = Bytes::from_static(b"second");
+    db.put_many([(k.clone(), first.clone())]).await?;
+    db.shutdown().await?;
+
+    let wal = dir.path().join("shard-00000/1.wal");
+    let original = std::fs::read(&wal)?;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&wal)?
+        .write_all(&[1, 2])?;
+    opts.io = IoBackend::Inline;
+    let db = ShardedDB::open(opts.clone()).await?;
+    assert_eq!(db.get_key(&k).await?, Some(first.clone()));
+    assert_eq!(std::fs::read(&wal)?, original);
+    db.put_many([(k.clone(), next.clone())]).await?;
+    db.shutdown().await?;
+
+    // Also append after reopening a complete log, then read with a different backend.
+    let db = ShardedDB::open(opts.clone()).await?;
+    assert_eq!(db.get_key(&k).await?, Some(next));
+    db.put_many([(k.clone(), first.clone())]).await?;
+    db.shutdown().await?;
+    opts.io = IoBackend::Positional;
+    let db = ShardedDB::open(opts.clone()).await?;
+    assert_eq!(db.get_key(&k).await?, Some(first));
+    db.shutdown().await?;
+
+    let mut broken = std::fs::read(&wal)?;
+    *broken.last_mut().unwrap() ^= 1;
+    std::fs::write(&wal, &broken)?;
+    opts.io = IoBackend::Inline;
+    let db = ShardedDB::open(opts).await?;
+    assert!(db.get_key(&k).await.is_err());
+    assert_eq!(std::fs::read(&wal)?, broken);
+    db.shutdown().await
+}

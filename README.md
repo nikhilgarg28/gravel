@@ -98,7 +98,9 @@ cache.close().await?;
   `Arc` and stop new work before calling `close()` or `shutdown()` on
   the owned handle.
 - **Resident workloads.** Set `options.io = IoBackend::Inline` to run
-  positional reads and decoding directly on each owner. This saves a
+  positional reads, decoding and shard recovery reads directly on each
+  owner. This includes marker checks, manifest and run index reads and
+  WAL replay. Repairs and writes still use Tokio. This saves a
   thread handoff on warm reads. A page fault or slow read can stall
   unrelated shards on the worker. `Auto` never chooses this mode.
 - **Linux.** Build with `--features io-uring` to let `IoBackend::Auto`
@@ -106,7 +108,7 @@ cache.close().await?;
   `io_backends()` to see the actual choice per worker. Set `options.io`
   to `IoBackend::IoUring` to require ring setup or `IoBackend::Positional`
   to force the portable path. Frames of 16 MiB or larger use positional
-  reads. WALs, builds and metadata use Tokio file I/O.
+  reads. Outside inline mode, startup reads also use the blocking pool.
 
 ## Short-lived CLI processes
 

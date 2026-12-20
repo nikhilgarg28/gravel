@@ -9,8 +9,10 @@ use hashbrown::{HashTable, hash_table::Entry as Slot};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::fs::{self, File};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::fs::File;
+#[cfg(test)]
+use tokio::io::AsyncSeekExt;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 type Entry = (Bytes, u64, Value);
@@ -335,19 +337,26 @@ impl Wal {
         seed: u32,
         interval_ms: Option<u64>,
     ) -> Result<(Self, Vec<Entry>, u64)> {
-        let bytes = fs::read(&path).await?;
+        let bytes = crate::IoBackend::read(&path).await?;
         let (entries, crc, end) = replay(&bytes, seed)?;
-        let mut file = File::options().write(true).open(path).await?;
+        // Seek to the last complete frame before handing the descriptor
+        // to Tokio. Truncation preserves the cursor and still requires sync.
+        let raw = crate::IoBackend::opening(move || -> std::io::Result<_> {
+            let mut file = std::fs::File::options().write(true).open(path)?;
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(end as u64))?;
+            Ok(file)
+        })
+        .await??;
+        let file = File::from_std(raw);
         if end != bytes.len() {
             file.set_len(end as u64).await?;
             file.sync_all().await?;
         }
-        file.seek(std::io::SeekFrom::Start(end as u64)).await?;
         Ok((Self::start(file, crc, interval_ms), entries, end as u64 - 8))
     }
 
     pub async fn open(path: PathBuf, seed: u32) -> Result<(Vec<Entry>, u32)> {
-        let bytes = fs::read(path).await?;
+        let bytes = crate::IoBackend::read(&path).await?;
         let (entries, crc, end) = replay(&bytes, seed)?;
         ensure!(end == bytes.len(), "short sealed WAL");
         Ok((entries, crc))

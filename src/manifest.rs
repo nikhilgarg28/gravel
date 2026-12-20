@@ -25,7 +25,7 @@ pub struct ManifestData {
 impl ManifestData {
     pub async fn load(options: &DBOptions) -> Result<Option<Self>> {
         let dir = &options.data_dir;
-        let bytes = match fs::read(dir.join("manifest")).await {
+        let bytes = match crate::IoBackend::read(&dir.join("manifest")).await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),

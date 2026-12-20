@@ -1,14 +1,15 @@
 use anyhow::{Result, bail};
 
-/// Read backend for compressed groups on shard threads. WALs, table builds
-/// and metadata operations use the portable Tokio file API in every mode.
+/// Read backend for compressed groups and shard recovery on owner threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoBackend {
     /// Use io_uring if compiled and permitted by this host.
     Auto,
     /// Dispatch positional reads to the worker's blocking pool.
     Positional,
-    /// Run positional reads and decompression on the owning worker.
+    /// Run positional reads, decompression and recovery reads on the owner.
+    /// This includes opening run indices and replaying logs. Writes,
+    /// including repairs of incomplete logs, still use Tokio file I/O.
     /// Only for known resident workloads. A cold page stalls this worker.
     /// Auto never selects this mode.
     Inline,
@@ -23,6 +24,34 @@ thread_local! {
 }
 
 impl IoBackend {
+    // Only a dedicated shard owner can select Inline. Avoid a blocking
+    // pool handoff for resident inputs, including the first lazy open.
+    pub(crate) async fn opening<T: Send + 'static>(
+        op: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        if Self::current() == Self::Inline {
+            Ok(op())
+        } else {
+            Ok(tokio::task::spawn_blocking(op).await?)
+        }
+    }
+
+    pub(crate) async fn exists(p: &std::path::Path) -> Result<bool> {
+        if Self::current() == Self::Inline {
+            Ok(p.try_exists()?)
+        } else {
+            Ok(tokio::fs::try_exists(p).await?)
+        }
+    }
+
+    pub(crate) async fn read(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        if Self::current() == Self::Inline {
+            std::fs::read(p)
+        } else {
+            tokio::fs::read(p).await
+        }
+    }
+
     pub(crate) fn run(self, work: impl Future<Output = Result<()>>) -> Result<()> {
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
         if matches!(self, Self::Auto | Self::IoUring) {

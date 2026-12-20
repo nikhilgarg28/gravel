@@ -126,7 +126,7 @@ impl DB {
 
     pub(crate) async fn lock_directory(dir: &std::path::Path) -> Result<DirectoryLock> {
         let dir = dir.to_owned();
-        tokio::task::spawn_blocking(move || Self::lock_directory_sync(&dir)).await?
+        crate::IoBackend::opening(move || Self::lock_directory_sync(&dir)).await?
     }
 
     pub(crate) fn lock_directory_sync(dir: &std::path::Path) -> Result<DirectoryLock> {
@@ -160,7 +160,7 @@ impl DB {
         let dir = &options.data_dir;
         let lock = Self::lock_directory(dir).await?;
         ensure!(
-            !fs::try_exists(dir.join("SHARDS")).await?,
+            !crate::IoBackend::exists(&dir.join("SHARDS")).await?,
             "use ShardedDB for this directory"
         );
         let mut runs = Runs::default();

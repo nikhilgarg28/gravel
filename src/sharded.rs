@@ -419,14 +419,14 @@ impl Table for ShardedDB {
 // must not turn every read from it into an ordinary cache miss.
 async fn open_shard(opts: DBOptions, create: bool) -> Result<Option<Rc<DB>>> {
     let marker = opts.data_dir.with_extension("present");
-    let known = fs::try_exists(&marker).await?;
+    let known = crate::IoBackend::exists(&marker).await?;
     if known {
         ensure!(
-            fs::try_exists(opts.data_dir.join("manifest")).await?,
+            crate::IoBackend::exists(&opts.data_dir.join("manifest")).await?,
             "missing initialized shard {}",
             opts.data_dir.display()
         );
-    } else if !create && !fs::try_exists(&opts.data_dir).await? {
+    } else if !create && !crate::IoBackend::exists(&opts.data_dir).await? {
         return Ok(None);
     }
     let db = Rc::new(DB::open(opts).await?);
